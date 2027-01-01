@@ -85,13 +85,13 @@ pub fn Actor.get_input(actor: Actor) -> std.json.Value
     }
 }
 
-pub fn Actor.push_data(actor: Actor, item: std.json.Value)
+pub fn Actor.push_data(mut actor: Actor, item: std.json.Value)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
     if !(item is .Object { .. }) { fail apify_client.ActorError { message: "Expected a dataset object" } }
-    if actor.client is .Some(client) { return client.push_data(item)? }
+    if actor.is_at_home() { return push_default_dataset(mut actor, item, 1)? }
     append_item(actor.directory, item) catch {
         _ => fail apify_client.ActorError { message: "Could not append to local dataset" }
     }

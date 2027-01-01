@@ -6,7 +6,7 @@ test "named datasets page, export, isolate and restart without overwriting exist
         let actor = Actor.init()?
         let data = actor.open_dataset("orders")?
         let rows = std.json.Value.parse(r#"[{"order":1},{"order":2}]"#)?
-        data.push_data(actor, rows)?
+        data.push_data(mut actor, rows)?
         let collected: Vec<std.json.Value> = []
         data.iterate_items(actor) { row => collected.push(row.clone()) }?
         assert collected == data.get_data(actor)?
@@ -14,7 +14,7 @@ test "named datasets page, export, isolate and restart without overwriting exist
         assert actor.open_dataset_by_id("orders")?.get_data(actor, 1, 1)?[0].get("order")?.as_u64() == .Some(2)
         assert data.get_info(actor)?.get("itemCount")?.as_u64() == .Some(2)
         let bad = std.json.Value.parse(r#"[{"order":3},1]"#)?
-        let rejected: Option<()> = try data.push_data(actor, bad)
+        let rejected: Option<()> = try data.push_data(mut actor, bad)
         assert rejected is .None
         let store = actor.open_key_value_store("exports")?
         data.export_to(actor, store, "new orders")?
@@ -116,7 +116,7 @@ test "platform storage opens named resources, pages keys and propagates errors w
                 let denied = serve_request(listener, "403 Forbidden", "{}")?
                 [opened, push, page, write, read, start, end, deleted, missing, denied]
             }
-            let outcome: Option<()> = try platform_stores(actor)
+            let outcome: Option<()> = try platform_stores(mut actor)
             let calls = server.join()?
             assert outcome is .Some(_)
             assert calls[0].starts_with("POST /v2/datasets?name=orders ")
@@ -172,13 +172,13 @@ test "platform queue locks, updates, releases and marks handled with one client 
     }
 }
 
-priv fn platform_stores(actor: Actor)
+priv fn platform_stores(mut actor: Actor)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
     let dataset = actor.open_dataset("orders")?
     let row = std.json.Value.parse(r#"{"n":1}"#) ?? .Null
-    dataset.push_data(actor, row)?
+    dataset.push_data(mut actor, row)?
     assert dataset.get_data(actor, 1, 2)? == [row.clone()]
     actor.set_value("A", row)?
     assert actor.get_value("A")? == .Some(row.clone())
@@ -228,7 +228,7 @@ test "local purge keeps input, named storage, and request list cursors until exp
         let assert .Some(record) = named.get_record(actor, "bytes")?
         assert record.data == raw.data && record.content_type == raw.content_type
         store.set_value(actor, "INPUT", request)?
-        data.push_data(actor, request)?
+        data.push_data(mut actor, request)?
         let id = queue.add_request(actor, request)?
         assert queue.get_request_by_unique_key(actor, "key")? == queue.get_request(actor, id)?
         let again = Actor.init_with_storage()?
@@ -244,7 +244,7 @@ test "local purge keeps input, named storage, and request list cursors until exp
         separate.drop(mut again)?
         assert separate.is_empty(again)?
         let other = again.open_dataset_by_id("other")?
-        other.push_data(again, request)?
+        other.push_data(mut again, request)?
         other.drop(mut again)?
         assert other.get_data(again)?.is_empty()
         again.purge_default_storages()?

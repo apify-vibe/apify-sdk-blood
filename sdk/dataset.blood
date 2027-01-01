@@ -14,16 +14,45 @@ priv fn local_rows(actor: Actor, id: str) -> Vec<(u64, str)> needs { std.sys.Fs 
     rows
 }
 
-pub fn Dataset.push_data(dataset: Dataset, actor: Actor, value: std.json.Value)
+/// A void-returning push must write every item or fail. Only the platform
+/// applies this charge. Keep the reservation if the write outcome is unclear.
+priv fn push_default_dataset(mut actor: Actor, value: std.json.Value, count: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if actor.billing.stopped { fail storage_error("Charging already stopped") }
+    let price = actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT)
+    if actor.billing.multi_tenant || price is .None {
+        return actor.apify_client()?.push_data(value)?
+    }
+    if actor.compute_push_data_limit("", count)? < count {
+        fail storage_error("Insufficient budget for the full dataset write")
+    }
+    let prior = actor.get_charged_event_count(DEFAULT_DATASET_EVENT)
+    if count > u64.MAX - prior { fail storage_error("Dataset item count overflow") }
+    let cost = (price ?? 0) * count
+    actor.billing.remaining -= cost
+    actor.apify_client()?.push_data(value)?
+    actor.billing.counts.insert(DEFAULT_DATASET_EVENT.clone(), prior + count)
+    actor.billing.confirmed += cost
+}
+
+pub fn Dataset.push_data(dataset: Dataset, mut actor: Actor, value: std.json.Value)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
     ensure_open(actor)?
-    if value is .List { items } {
+    let count = if value is .List { items } {
         for i in 0..items.len() { if !items[i].is_object() { fail storage_error("Expected dataset objects") } }
         if items.len() == 0 { return }
-    } else if !value.is_object() { fail storage_error("Expected a dataset object or array") }
+        items.len()
+    } else if value.is_object() { 1u64 } else { fail storage_error("Expected a dataset object or array") }
+    let _ = dataset.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
+        // Match by resolved ID so default, alias and explicit handles agree.
+        if dataset.id == actor.open_dataset()?.id {
+            return push_default_dataset(mut actor, value, count)?
+        }
         let response = sdk_request(actor, .Post, "datasets/${dataset.id}/items", .Some(value.clone()))?
         return check_storage_status(response)?
     }
@@ -40,6 +69,7 @@ pub fn Dataset.get_data(dataset: Dataset, actor: Actor, offset: u64 = 0, limit: 
 {
     ensure_open(actor)?
     if limit == 0 { return [] }
+    let _ = dataset.reads.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Get, "datasets/${dataset.id}/items?offset=$offset&limit=$limit")?
         let .List { items } = checked_json(response)? else { fail storage_error("Expected dataset array") }

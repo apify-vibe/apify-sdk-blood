@@ -13,7 +13,7 @@ test "dataset windows preserve absolute entry indexes and relative callback inde
         let seed = std.json.Value.from_u64(10)
         assert data.reduce(actor, add_row)? is .None
         assert data.reduce(actor, add_row, .Some(seed.clone()))? == .Some(seed.clone())
-        data.push_data(actor, std.json.Value.parse(r#"[{"n":1},{"n":2},{"n":4}]"#)?)?
+        data.push_data(mut actor, std.json.Value.parse(r#"[{"n":1},{"n":2},{"n":4}]"#)?)?
         assert data.values(actor, 1, 0)?.is_empty()
         assert data.values(actor, 1)? == data.get_data(actor, 1)?
         assert data.export(actor)? == data.get_data(actor)?
@@ -38,7 +38,7 @@ test "CSV exports quote fields and optionally collect columns, JSON retains obje
         data.export_to_csv(actor, store, "empty")?
         assert store.get_record(actor, "empty")?.get()?.data.is_empty()
         let rows = std.json.Value.parse(r#"[{"a,b":"a\"b\nc","n":1},{"n":2,"extra":{"k":"v"}}]"#)?
-        data.push_data(actor, rows)?
+        data.push_data(mut actor, rows)?
         data.export_to_json(actor, store, "json")?
         assert store.get_value(actor, "json")? == .Some(rows.clone())
         data.export_to_csv(actor, store, "csv")?
@@ -58,15 +58,15 @@ test "purge keeps the dataset identity and sibling datasets, and rejects platfor
         let data = actor.open_dataset("orders")?
         let sibling = actor.open_dataset("sibling")?
         let row = std.json.Value.parse(r#"{"n":1}"#)?
-        data.push_data(actor, row)?
-        sibling.push_data(actor, row)?
+        data.push_data(mut actor, row)?
+        sibling.push_data(mut actor, row)?
         let path = std.path.join(actor.directory, "datasets/orders/__metadata__.json")
         let before = read_json<DatasetMetadata>(path)?
         data.purge(actor)?
         let after = read_json<DatasetMetadata>(path)?
         assert before.id == after.id && after.item_count == 0
         assert data.values(actor)?.is_empty() && sibling.values(actor)?.len() == 1
-        data.push_data(actor, row)?
+        data.push_data(mut actor, row)?
         assert data.values(actor)? == [row.clone()]
         let remote = Actor.loopback(1)
         let platform = remote.open_dataset()?

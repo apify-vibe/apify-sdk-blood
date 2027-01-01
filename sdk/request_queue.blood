@@ -48,6 +48,7 @@ pub fn RequestQueue.add_request(queue: RequestQueue, actor: Actor, request: std.
     ensure_open(actor)?
     let key = storage_field(request, "uniqueKey")?
     if key.is_empty() || storage_field(request, "url")?.is_empty() { fail storage_error("Missing URL or unique key") }
+    let _ = queue.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let path = "request-queues/${queue.id}/requests?clientKey=${queue.client_key}&forefront=$forefront"
         let data = sdk_data(actor, .Post, path, .Some(updated_request(request, "", false)?))?
@@ -99,6 +100,7 @@ priv fn next_available(queue: RequestQueue, actor: Actor, lock: bool, lock_secs:
     fails { apify_client.ActorError, std.sys.IoError }
 {
     ensure_open(actor)?
+    if lock { let _ = queue.head_item_reads.fetch_add(1, .Relaxed) }
     if actor.is_at_home() {
         let path = "request-queues/${queue.id}/head"
         let query = "limit=1&clientKey=${queue.client_key}"
@@ -159,6 +161,7 @@ priv fn finish_request(mut queue: RequestQueue, actor: Actor, request: std.json.
     let id = apify_client.storage_segment(storage_field(request, "id")?)?
     if !queue.leased.contains(id) { fail storage_error("Request was not fetched by this queue") }
     let updated = updated_request(request, id, handled)?
+    let _ = queue.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let path = "request-queues/${queue.id}/requests/$id"
         let query = "clientKey=${queue.client_key}&forefront=$forefront"

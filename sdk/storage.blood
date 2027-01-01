@@ -89,6 +89,8 @@ pub fn Dataset.id(storage: Dataset) -> str { storage.id.clone() }
 
 pub struct Dataset {
     priv id: str
+    priv reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv writes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
 pub fn Actor.open_dataset(actor: Actor, name: str = "") -> Dataset
@@ -132,6 +134,10 @@ pub fn KeyValueStore.id(storage: KeyValueStore) -> str { storage.id.clone() }
 
 pub struct KeyValueStore {
     priv id: str
+    priv reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv writes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv deletes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
 pub fn Actor.open_key_value_store(actor: Actor, name: str = "") -> KeyValueStore
@@ -175,6 +181,8 @@ pub fn RequestQueue.id(storage: RequestQueue) -> str { storage.id.clone() }
 
 pub struct RequestQueue {
     priv id: str
+    priv writes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv head_item_reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     priv client_key: str
     priv leased: Set<str> = Set.new()
     priv expected_processing_secs: u64 = 0
