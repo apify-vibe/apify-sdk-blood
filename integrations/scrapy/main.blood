@@ -1,0 +1,13 @@
+namespace exchange
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Stdio.read_all_bytes(1024 * 1024)?
+        let .Ok(input) = try std.json.Value.parse_bytes(bytes.view_of()) else { return 1 }
+        let notes = std.json.object()
+        notes.push("blood", .Str("ok"))
+        let .Ok(record) = try apify_sdk.scrapy_request(input, notes.finish()) else { return 2 }
+        std.sys.Stdio.write_out(record.encode())?
+        0
+    }
+}
