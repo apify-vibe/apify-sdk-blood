@@ -18,18 +18,35 @@ pub fn KeyValueStore.get_value(store: KeyValueStore, actor: Actor, key: str) -> 
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
-    ensure_open(actor)?
-    let name = record_name(key)?
-    let _ = store.reads.fetch_add(1, .Relaxed)
-    if actor.is_at_home() {
-        let response = sdk_request(actor, .Get, "key-value-stores/${store.id}/records/$name")?
-        if response.status == 404 { return .None }
-        return .Some(checked_json(response)?)
+    let .Some(record) = store.get_record(actor, key)? else { return .None }
+    let mime = std.text.ascii_lower_str(record.content_type.split(";")[0].trim())
+    if mime == "application/json" || mime.ends_with("+json") {
+        let value = std.json.Value.parse_bytes(record.data) catch { _ => fail storage_error("Invalid JSON record") }
+        return .Some(value)
     }
-    let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
-    if std.sys.Fs.exists("$path.json")? { return .Some(read_json<std.json.Value>("$path.json")?) }
-    if !std.sys.Fs.exists("$path.__metadata__.json")? { return .None }
-    .Some(read_input(actor.directory, name, store.id)?)
+    if mime == "application/x-none" { return .Some(.Null) }
+    if mime.starts_with("text/") {
+        let text = std.text.from_utf8_lossy(record.data)
+        if std.bytes.of_str(text) != record.data { fail storage_error("Invalid UTF-8 record") }
+        return .Some(.Str(text))
+    }
+    fail storage_error("Use get_record for binary content")
+}
+
+/// A default input can be an extensionless JSON file without a metadata sidecar.
+priv fn bare_input(store: KeyValueStore, actor: Actor, name: str, path: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    store.id == "default" && name == actor.input_key && input_file(path)? && !input_file("$path.__metadata__.json")?
+}
+
+/// A storage write must not overwrite a project file or create a second input.
+priv fn check_input_conflict(store: KeyValueStore, actor: Actor, name: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError }
+{
+    if store.id == "default" && name == actor.input_key && (input_file(name)? || input_file("$name.json")?) {
+        fail multiple_inputs()
+    }
 }
 
 pub fn KeyValueStore.set_value(store: KeyValueStore, actor: Actor, key: str, value: std.json.Value)
@@ -39,13 +56,19 @@ pub fn KeyValueStore.set_value(store: KeyValueStore, actor: Actor, key: str, val
     ensure_open(actor)?
     let name = record_name(key)?
     if value.is_null() { return store.delete(actor, key)? }
+    if !actor.is_at_home() { check_input_conflict(store, actor, name)? }
     let _ = store.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         return check_storage_status(sdk_request(actor, .Put, "key-value-stores/${store.id}/records/$name", .Some(value.clone()))?)?
     }
     let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
     std.sys.Fs.make_dir_all(folder)?
-    std.sys.Fs.write_atomic("$folder/$name.json", std.json.encode_pretty(value))?
+    let path = "$folder/$name"
+    if bare_input(store, actor, name, path)? {
+        if input_file("$path.json")? { fail multiple_inputs() }
+        return std.sys.Fs.write_atomic(path, std.json.encode_pretty(value))?
+    }
+    std.sys.Fs.write_atomic("$path.json", std.json.encode_pretty(value))?
 }
 
 pub fn KeyValueStore.delete(store: KeyValueStore, actor: Actor, key: str)
@@ -61,6 +84,7 @@ pub fn KeyValueStore.delete(store: KeyValueStore, actor: Actor, key: str)
         return
     }
     let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
+    if bare_input(store, actor, name, path)? { std.sys.Fs.remove(path)? }
     if std.sys.Fs.exists("$path.__metadata__.json")? {
         let meta = read_json<RecordMetadata>("$path.__metadata__.json")?
         if meta.key != key { fail storage_error("Record key mismatch") }
@@ -96,6 +120,9 @@ pub fn KeyValueStore.list_keys(store: KeyValueStore, actor: Actor) -> Vec<str>
     if !std.sys.Fs.exists(folder)? { return keys }
     for entry in std.sys.Fs.list(folder)? {
         let name = entry.name
+        if bare_input(store, actor, name, "$folder/$name")? && seen.insert(name.clone()) {
+            keys.push(name.clone())
+        }
         if entry.kind != .File || !name.ends_with(".json") || name == "__metadata__.json" || name.starts_with("__RQ_STATE_") { continue }
         let key = if name.ends_with(".__metadata__.json") {
             read_json<RecordMetadata>("$folder/$name")?.key
@@ -150,7 +177,8 @@ pub fn KeyValueStore.record_exists(store: KeyValueStore, actor: Actor, key: str)
         return true
     }
     let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
-    std.sys.Fs.exists("$path.json")? || (std.sys.Fs.exists(path)? && std.sys.Fs.exists("$path.__metadata__.json")?)
+    std.sys.Fs.exists("$path.json")? || bare_input(store, actor, name, path)? ||
+        (std.sys.Fs.exists(path)? && std.sys.Fs.exists("$path.__metadata__.json")?)
 }
 
 pub fn KeyValueStore.get_record(store: KeyValueStore, actor: Actor, key: str) -> Option<StorageRecord>
@@ -170,6 +198,9 @@ pub fn KeyValueStore.get_record(store: KeyValueStore, actor: Actor, key: str) ->
     let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
     if std.sys.Fs.exists("$path.json")? {
         return .Some(StorageRecord { data: std.sys.Fs.read("$path.json")?, content_type: "application/json" })
+    }
+    if bare_input(store, actor, name, path)? {
+        return .Some(StorageRecord { data: std.sys.Fs.read(path)?, content_type: "application/json" })
     }
     if !std.sys.Fs.exists("$path.__metadata__.json")? { return .None }
     let meta = read_json<RecordMetadata>("$path.__metadata__.json")?
@@ -193,6 +224,7 @@ pub fn KeyValueStore.set_record(store: KeyValueStore, actor: Actor, key: str, re
     }
     // A bare binary file must never shadow another record's .json file or sidecar.
     if name.ends_with(".json") { fail storage_error("Reserved suffix for local binary records") }
+    check_input_conflict(store, actor, name)?
     let _ = store.writes.fetch_add(1, .Relaxed)
     let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
     std.sys.Fs.make_dir_all(folder)?
