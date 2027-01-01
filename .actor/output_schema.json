@@ -1,0 +1,11 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Text metrics",
+    "properties": {
+        "dataset": {
+            "type": "string",
+            "title": "Metrics",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        }
+    }
+}
