@@ -102,7 +102,7 @@ test "Charged pushes validate before billing and keep ambiguous reservations out
         defer std.sys.Net.close_quiet(move listener)
         let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
         actor.configure_charging(7, fixture_prices(3))?
-        assert (try actor.push_charged_data([.Null], "page", "invalid")) is .Err(_)
+        assert (try actor.push_data_with_charging([.Null], "page", "invalid")) is .Err(_)
         assert actor.max_total_charge() == 7 && actor.chargeable_within_limit("page")? == 2
         scope {
             let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
@@ -111,11 +111,11 @@ test "Charged pushes validate before billing and keep ambiguous reservations out
             assert actor.total_charged() == 0 && actor.compute_push_data_limit("page", 2)? == 1
             let json = std.json.Value.parse(r#"{"name":"first"}"#)?
             let server = fork {
-                let charge = serve_request(listener, "201 Created", "{}")?
                 let write = serve_request(listener, "201 Created", "{}")?
+                let charge = serve_request(listener, "201 Created", "{}")?
                 [charge, write]
             }
-            let result = try actor.push_charged_data([json.clone(), json.clone()], "page", "second")
+            let result = try actor.push_data_with_charging([json.clone(), json.clone()], "page", "second")
             let pair = server.join()?
             assert result?.charged_count == 1 && actor.is_event_charge_limit_reached("page")?
             assert pair[0].starts_with("POST /v2/actor-runs/run1/charge HTTP") && pair[0].contains("\"count\":1")
