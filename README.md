@@ -61,13 +61,13 @@ On graceful abort, `actor.is_aborting()` becomes true. Stop taking new work, set
 
 ## Child runs
 
-Use a stable run name for work that must survive a restart. If the registry write fails after a successful start, the SDK returns the run and sets `actor.child_save_pending()`. Retry `actor.save_child_runs()?` on that handle. Starting again without a name can launch a second paid run. A call polls for at most 20 seconds per request. If polling fails, use `actor.child_runs()` to find the accepted run ID and check its status. A timeout or unreadable response to a start POST can leave a running child without a known ID. Check the platform before trying another start.
+Use a stable run name for work that must survive a restart. If the registry write fails after a successful start, the SDK returns the run and sets `actor.child_save_pending()`. Retry `actor.save_child_runs()?` on that handle. Starting again without a name can launch a second paid run. A call polls for at most 20 seconds per request. By default, it retries a failed poll up to four times on network errors, 404, 408, 429 and 5xx responses. It never repeats the start POST. If polling fails, use `actor.child_runs()` to find the accepted run ID and check its status. A timeout or unreadable response to a start POST can leave a running child without a known ID. Check the platform before trying another start.
 
 Use `ChildOptions.raw_input` with a `StorageRecord` for bytes and a content type. Leave the JSON argument null. Set `timeout` to `inherit` in the query to use the parent’s remaining time. Without a parent deadline the SDK omits this option. Resurrection also accepts build, memory, maxItems, maxTotalChargeUsd and restartOnError.
 
-For a named child, `abort_with_parent: .None` preserves the previous setting and `.Some(false)` unlinks it. Set `replace_deleted` only if a 404 for a named run should start a new paid run. The default is false.
+For a named child, `abort_with_parent: .None` preserves the previous setting and `.Some(false)` unlinks it. Set `replace_deleted` only if a 404 for a named run should start a new paid run. The default is false. Replacement and slot release require five consecutive 404 responses over at least three seconds.
 
-Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK GET requests up to five times. The default is zero. A Retry-After header leaves scheduling to the caller. Writes and direct client calls keep their own behavior.
+Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK GET requests up to five times. Outside child polling, the default is zero and a Retry-After header leaves scheduling to the caller. Child polling accepts numeric retry delays of up to eight seconds. Writes and direct client calls keep their own behavior.
 
 ## Proxy URLs
 
