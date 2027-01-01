@@ -1,0 +1,100 @@
+namespace apify_sdk
+
+/// Bind a cursor to the resolved sources. An upstream change must not silently skip new entries.
+pub fn ApifyRequestList.save_state(list: ApifyRequestList, actor: Actor, key: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let state = std.json.object()
+    state.push("position", std.json.Value.from_u64(list.position()))
+    state.push("sources", .Str(std.enc.hex_str(std.crypto.sha256(std.json.encode(list.requests)))))
+    actor.set_value(key, state.finish())?
+}
+
+pub fn ApifyRequestList.restore_state(mut list: ApifyRequestList, actor: Actor, key: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let .Some(saved) = actor.get_value(key)? else { return false }
+    if storage_field(saved, "sources")? != std.enc.hex_str(std.crypto.sha256(std.json.encode(list.requests))) {
+        fail storage_error("Request list sources changed")
+    }
+    let position = saved.get("position") ?? .Null
+    let .Some(index) = position.as_u64() else { fail storage_error("Invalid request list position") }
+    list.resume(index)?
+    true
+}
+
+pub fn Actor.init_with_storage() -> Actor
+    needs { std.sys.Env, std.sys.Fs } fails { apify_client.ActorError, std.sys.IoError }
+{
+    let actor = Actor.init()?
+    let purge = std.text.ascii_lower_str(std.os.env("APIFY_PURGE_ON_START") ?? "true")
+    if !actor.is_at_home() && (purge == "1" || purge == "true") { actor.purge_default_storages()? }
+    actor
+}
+
+/// Startup purge is local only. Leave input and all named storage directories in place.
+pub fn Actor.purge_default_storages(mut actor: Actor)
+    needs { std.sys.Fs } fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if actor.is_at_home() { fail storage_error("Cannot purge platform defaults") }
+    let key = actor.input_key
+    for collection in ["datasets", "request_queues", "key_value_stores"] {
+        let folder = std.path.join(actor.directory, "$collection/default")
+        if !std.sys.Fs.exists(folder)? { continue }
+        for entry in std.sys.Fs.list(folder)? {
+            let name = entry.name
+            if entry.kind != .File { continue }
+            if collection == "key_value_stores" && (name == key || name == "$key.json" || name == "$key.__metadata__.json") { continue }
+            std.sys.Fs.remove(std.path.join(folder, name))?
+        }
+    }
+    actor.aliases = Map.new()
+}
+
+pub fn Dataset.drop(storage: Dataset, mut actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() {
+        check_storage_status(sdk_request(actor, .Delete, "datasets/$id")?)?
+    } else {
+        let path = std.path.join(actor.directory, "datasets/$id")
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    actor.aliases = Map.new()
+}
+
+pub fn KeyValueStore.drop(storage: KeyValueStore, mut actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() {
+        check_storage_status(sdk_request(actor, .Delete, "key-value-stores/$id")?)?
+    } else {
+        let path = std.path.join(actor.directory, "key_value_stores/$id")
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    actor.aliases = Map.new()
+}
+
+pub fn RequestQueue.drop(storage: RequestQueue, mut actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() {
+        check_storage_status(sdk_request(actor, .Delete, "request-queues/$id")?)?
+    } else {
+        let path = std.path.join(actor.directory, "request_queues/$id")
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    actor.aliases = Map.new()
+}

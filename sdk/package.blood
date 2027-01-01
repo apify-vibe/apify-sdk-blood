@@ -3,6 +3,7 @@ Package {
     name: "apify_sdk"
     version: "0.0.1"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Stdio]
     deps: [
         Dep { name: "html", source: .Blood }
         Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "f4f331225c18bbcb9291bade5099473c572cf8f7", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

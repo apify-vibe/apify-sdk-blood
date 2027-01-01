@@ -129,3 +129,71 @@ pub fn Actor.use_state(actor: Actor, key: str, initial: std.json.Value, update: 
     actor.set_value(key, value)?
     value
 }
+
+pub struct StorageRecord {
+    pub data: Vec<u8>
+    pub content_type: str
+}
+
+pub fn KeyValueStore.record_exists(store: KeyValueStore, actor: Actor, key: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Head, "key-value-stores/${store.id}/records/$name")?
+        if response.status == 404 { return false }
+        check_storage_status(response)?
+        return true
+    }
+    let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
+    std.sys.Fs.exists("$path.json")? || (std.sys.Fs.exists(path)? && std.sys.Fs.exists("$path.__metadata__.json")?)
+}
+
+pub fn KeyValueStore.get_record(store: KeyValueStore, actor: Actor, key: str) -> Option<StorageRecord>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Get, "key-value-stores/${store.id}/records/$name")?
+        if response.status == 404 { return .None }
+        check_storage_status(response)?
+        let mime = response.headers.get("Content-Type") ?? "application/octet-stream"
+        return .Some(StorageRecord { data: response.body, content_type: mime.clone() })
+    }
+    let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
+    if std.sys.Fs.exists("$path.json")? {
+        return .Some(StorageRecord { data: std.sys.Fs.read("$path.json")?, content_type: "application/json" })
+    }
+    if !std.sys.Fs.exists("$path.__metadata__.json")? { return .None }
+    let meta = read_json<RecordMetadata>("$path.__metadata__.json")?
+    if meta.key != key { fail storage_error("Record key mismatch") }
+    .Some(StorageRecord { data: std.sys.Fs.read(path)?, content_type: meta.content_type })
+}
+
+pub fn KeyValueStore.set_record(store: KeyValueStore, actor: Actor, key: str, record: StorageRecord)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if record.content_type.trim().is_empty() || record.content_type.contains("\r") || record.content_type.contains("\n") {
+        fail storage_error("Invalid content type")
+    }
+    if actor.is_at_home() {
+        let path = "key-value-stores/${store.id}/records/$name"
+        return check_storage_status(sdk_request(actor, .Put, path, .None, .Some(record.clone()))?)?
+    }
+    // A bare binary file must never shadow another record's .json file or sidecar.
+    if name.ends_with(".json") { fail storage_error("Reserved suffix for local binary records") }
+    let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
+    std.sys.Fs.make_dir_all(folder)?
+    let path = "$folder/$name"
+    let metadata = RecordMetadata { key: key.clone(), content_type: record.content_type.clone() }
+    std.sys.Fs.write_atomic(path, record.data)?
+    std.sys.Fs.write_atomic("$path.__metadata__.json", std.json.encode(metadata))?
+    if std.sys.Fs.exists("$path.json")? { std.sys.Fs.remove("$path.json")? }
+}

@@ -7,6 +7,9 @@ test "named datasets page, export, isolate and restart without overwriting exist
         let data = actor.open_dataset("orders")?
         let rows = std.json.Value.parse(r#"[{"order":1},{"order":2}]"#)?
         data.push_data(actor, rows)?
+        let collected: Vec<std.json.Value> = []
+        data.iterate_items(actor) { row => collected.push(row.clone()) }?
+        assert collected == data.get_data(actor)?
         assert actor.open_dataset()?.get_data(actor)?.is_empty()
         assert actor.open_dataset_by_id("orders")?.get_data(actor, 1, 1)?[0].get("order")?.as_u64() == .Some(2)
         assert data.get_info(actor)?.get("itemCount")?.as_u64() == .Some(2)
@@ -198,4 +201,68 @@ priv fn platform_queue(actor: Actor, mut queue: RequestQueue)
     let .Some(second) = queue.fetch_next_request(actor)? else { assert false; return }
     queue.mark_request_handled(actor, second)?
     assert queue.is_finished(actor)?
+}
+
+test "local purge keeps input, named storage, and request list cursors until expressly reset" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let store = actor.open_key_value_store()?
+        let data = actor.open_dataset()?
+        let queue = actor.open_request_queue()?
+        let named = actor.open_key_value_store_by_id("named")?
+        let request = std.json.Value.parse(r#"{"url":"https://example.com","uniqueKey":"key"}"#)?
+        let list = ApifyRequestList { requests: [request.clone()] }
+        assert !list.restore_state(actor, "cursor")?
+        let _ = list.fetch_next_request()
+        list.save_state(actor, "cursor")?
+        let next = ApifyRequestList { requests: [request.clone()] }
+        assert next.restore_state(actor, "cursor")?
+        assert next.position() == 1
+        let changed = ApifyRequestList {}
+        let accepted: Option<bool> = try changed.restore_state(actor, "cursor")
+        assert accepted is .None
+        let raw = StorageRecord { data: [0, 255, 0], content_type: "application/octet-stream" }
+        named.set_record(actor, "bytes", raw)?
+        assert named.record_exists(actor, "bytes")?
+        let assert .Some(record) = named.get_record(actor, "bytes")?
+        assert record.data == raw.data && record.content_type == raw.content_type
+        store.set_value(actor, "INPUT", request)?
+        data.push_data(actor, request)?
+        let id = queue.add_request(actor, request)?
+        assert queue.get_request_by_unique_key(actor, "key")? == queue.get_request(actor, id)?
+        let again = Actor.init_with_storage()?
+        assert again.get_input()? == request
+        assert again.get_value("cursor")? is .None
+        assert queue.is_finished(again)?
+        assert data.get_data(again)?.is_empty()
+        assert named.record_exists(again, "bytes")?
+        named.drop(mut again)?
+        assert !named.record_exists(again, "bytes")?
+        let separate = again.open_request_queue_by_id("tasks")?
+        let _ = separate.add_request(again, request)?
+        separate.drop(mut again)?
+        assert separate.is_empty(again)?
+        let other = again.open_dataset_by_id("other")?
+        other.push_data(again, request)?
+        other.drop(mut again)?
+        assert other.get_data(again)?.is_empty()
+        again.purge_default_storages()?
+    }
+}
+
+test "logging methods honor the threshold and suppress repeated warnings" {
+    provide { std.sys.SystemStdio } {
+        let logger = Logger { level: 2 }
+        logger.info("quiet")
+        logger.debug("quiet")
+        logger.perf("quiet")
+        logger.soft_fail("quiet")
+        logger.warning_once("repeat")
+        logger.warning_once("repeat")
+        assert logger.seen.len() == 1
+        logger.warning("warning")
+        logger.error("error")
+        logger.exception("exception")
+    }
 }

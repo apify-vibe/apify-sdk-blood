@@ -2,7 +2,7 @@
 
 **This is an unofficial, pre-alpha SDK.** Its API can change. The client uses BLOOD's unaudited TLS implementation. Keep it off production traffic.
 
-The SDK reads [Apify Actor](https://docs.apify.com/platform/actors) input and appends JSON objects to the default dataset. It uses `apify_client` for platform storage and runs locally without Crawlee or credentials.
+Build an [Apify Actor](https://docs.apify.com/platform/actors) that reads input, writes datasets, queues requests, and responds to platform events. Start with the [example Actor](.actor/README.md) or check the [feature inventory](docs/coverage.md) against the JavaScript and Python SDKs.
 
 ## Run locally
 
@@ -30,10 +30,22 @@ The first row goes to `storage/datasets/default/000000001.json`. Another run app
 ## Configuration
 
 - `APIFY_LOCAL_STORAGE_DIR` changes the local storage root. It defaults to `storage`.
-- `ACTOR_INPUT_KEY` selects the record, followed by `APIFY_INPUT_KEY` and then `INPUT`. Keys accept ASCII letters, digits, underscores and hyphens. The SDK reads `<key>.json` first, then an extensionless record with `<key>.__metadata__.json`.
+- `ACTOR_INPUT_KEY` selects the record, followed by `APIFY_INPUT_KEY` and then `INPUT`. Keys accept ASCII letters, digits, underscores, and hyphens. Keep one input file in the default key-value store or working directory, either `<key>.json` or `<key>`. A JSON file takes precedence over an older record with a metadata sidecar in the same store.
 - `APIFY_IS_AT_HOME` selects local storage when absent, `0` or `false`. A value of `1` or `true` selects the platform client. Invalid settings or missing platform credentials and storage IDs fail initialization.
 
 `actor.is_at_home()` reports whether the Actor has a platform client. `actor.get_input()` fails if the input is missing or malformed. `actor.push_data(item)` accepts one JSON object. Both operations return errors after `actor.exit()`. Calling `exit()` twice is safe.
+
+Use `get_input_bytes()` for binary input. Local JSON input supports top-level schema defaults and Google Sheets link normalization. Use `validate_input` for explicit schema checks. JSON5 parsing and automatic decryption of encrypted input fields are unavailable.
+
+## Storage
+
+`Actor.init()` keeps local data between runs. `Actor.init_with_storage()` clears the default local stores on startup while preserving input, unless you set `APIFY_PURGE_ON_START=false`. Both leave named stores in place.
+
+Open the default dataset with `actor.open_dataset()?` or pass a name. Use `open_dataset_by_id` for an ID and `open_dataset_alias` for a run-scoped alias. Key-value stores and request queues follow the same naming pattern. Unnamed aliases use the default key-value store to survive restarts. Use one writer for local storage and alias registration.
+
+Pass the Actor handle to each storage operation. For example, `dataset.push_data(actor, rows)?` accepts one object or an array of objects. Use `store.set_record` for bytes with a content type. Setting a JSON value to null deletes the key. `actor.use_state` saves each callback's result synchronously.
+
+A platform queue locks one request at a time and reads its full record before returning it. Mark the request handled or reclaim it before the lock expires. The local queue uses a single-writer JSON file and remembers active leases in memory. Reopening the queue makes unfinished work available again. Request lists can save and restore their position against the same resolved sources.
 
 ## Events
 
@@ -64,3 +76,5 @@ After `migrating` or `aborting`, the SDK sends one final `persistState` and stop
 ## Tests
 
 Run `CONTAINER_ENGINE=podman scripts/test.sh`. The first image build fetches the pinned compiler and dependencies. Tests run offline with in-memory storage, simulated settings and clocks, and loopback HTTP and WebSocket servers. They need no credentials and make no live platform calls.
+
+Run `scripts/test.sh scrapy` separately to test the optional Python bridge. The [example image smoke test](.actor/README.md) checks the compiled Actor as a nonroot process.

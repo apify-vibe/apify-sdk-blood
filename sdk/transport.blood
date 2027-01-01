@@ -14,7 +14,7 @@ pub fn Actor.loopback(port: u16, run_id: str = "run1") -> Actor {
 /// Additional SDK operations that the pinned client doesn't expose yet.
 /// Only a fixed origin receives the platform's credential. Never follow redirects.
 /// Resource code must encode every user-controlled segment before adding it to path.
-priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None) -> http.ClientResponse
+priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
@@ -29,6 +29,10 @@ priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<s
     let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
     let request = http.ClientRequest.new(method, "$origin/v2/$path")
     if body is .Some(value) { request = request.with_json(value) }
+    if raw is .Some(record) {
+        request.headers.set("Content-Type", record.content_type) catch { _ => fail storage_error("Invalid content type") }
+        request.body = .Bytes { data: record.data.clone() }
+    }
     if !local {
         let credential = std.os.env("APIFY_TOKEN") ?? ""
         if credential.is_empty() { fail apify_client.ActorError { message: "Missing platform credentials" } }
