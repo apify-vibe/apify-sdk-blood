@@ -1,0 +1,114 @@
+namespace apify_sdk
+
+test "local text records compare original keys and reject invalid UTF-8" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let store = actor.open_key_value_store()?
+        for key in ["page (1)", "it's", "a!b"] {
+            let record = StorageRecord { data: std.bytes.of_str("čaj"), content_type: "text/plain; charset=utf-8" }
+            store.set_record(actor, key, record)?
+            assert store.get_value(actor, key)? == .Some(.Str("čaj"))
+        }
+        store.set_record(actor, "bad", StorageRecord { data: [255], content_type: "text/plain" })?
+        let bad: Option<Option<std.json.Value>> = try store.get_value(actor, "bad")
+        assert bad is .None
+    }
+}
+
+@timeout(ms: 10000)
+test "platform text stays text even when the body looks like JSON" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let server = fork { serve_request(listener, "200 OK", "42", "Text/Plain; charset=utf-8")? }
+            let value: Option<Option<std.json.Value>> = try actor.get_value("page (1)")
+            assert server.join()?.starts_with("GET /v2/key-value-stores/kv/records/page%20")
+            assert value == .Some(.Some(.Str("42")))
+        }
+    }
+}
+
+test "updating a bare default input leaves one readable record after startup purge" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let folder = "storage/key_value_stores/default"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("$folder/INPUT", "false")?
+        let actor = Actor.init()?
+        let store = actor.open_key_value_store()?
+        assert store.list_keys(actor)? == ["INPUT"]
+        assert store.record_exists(actor, "INPUT")?
+        assert actor.get_value("INPUT")? == .Some(.Bool(false))
+        actor.set_value("INPUT", .Bool(true))?
+        let next = Actor.init_with_storage()?
+        assert next.get_input()? == .Bool(true)
+        assert next.get_value("INPUT")? == .Some(.Bool(true))
+        assert !std.sys.Fs.exists("$folder/INPUT.json")?
+        next.set_value("INPUT", .Null)?
+        assert !store.record_exists(next, "INPUT")?
+        std.sys.Fs.write_atomic("INPUT", "42")?
+        let conflict: Option<()> = try next.set_value("INPUT", .Bool(true))
+        assert conflict is .None
+        assert next.get_input()?.as_u64() == .Some(42)
+    }
+}
+
+@timeout(ms: 10000)
+test "platform drop removes a legacy alias and preserves unrelated entries" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let store = actor.open_key_value_store_by_id("old")?
+        let legacy = std.json.object()
+        legacy.push("KeyValueStore,temp,${alias_scope()}", .Str("old"))
+        legacy.push("Dataset,temp,${alias_scope()}", .Str("old"))
+        let body = legacy.finish().encode()
+        scope {
+            let server = fork {
+                let drop = serve_request(listener, "204 No Content", "")?
+                let read = serve_request(listener, "404 Not Found", "")?
+                let fallback = serve_request(listener, "200 OK", body)?
+                let write = serve_request(listener, "201 Created", "")?
+                [drop, read, fallback, write]
+            }
+            let outcome: Option<()> = try store.drop(mut actor)
+            let calls = server.join()?
+            assert outcome is .Some(_)
+            assert calls[0].starts_with("DELETE /v2/key-value-stores/old ")
+            assert calls[1].starts_with("GET /v2/key-value-stores/kv/records/APIFY_STORAGE_ALIASES_MAPPING ")
+            assert calls[2].starts_with("GET /v2/key-value-stores/kv/records/__STORAGE_ALIASES_MAPPING ")
+            assert calls[3].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_STORAGE_ALIASES_MAPPING ")
+            let saved = std.json.Value.parse(calls[3].split("\r\n\r\n")[1])?
+            assert saved.len() == 1 && saved.get("Dataset,temp,${alias_scope()}")?.as_str() == .Some("old")
+        }
+    }
+}
+
+test "dropping storage forgets only its own persisted aliases across restarts" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset_alias("out")?
+        let store = actor.open_key_value_store_alias("out")?
+        let queue = actor.open_request_queue_alias("out")?
+        let retained = actor.open_key_value_store_alias("keep")?
+        store.drop(mut actor)?
+        assert actor.open_key_value_store_alias("out")?.id() != store.id()
+        let restarted = Actor.init()?
+        assert restarted.open_key_value_store_alias("out")?.id() != store.id()
+        assert restarted.open_dataset_alias("out")?.id() == data.id()
+        assert restarted.open_request_queue_alias("out")?.id() == queue.id()
+        data.drop(mut restarted)?
+        queue.drop(mut restarted)?
+        let next = Actor.init()?
+        assert next.open_dataset_alias("out")?.id() != data.id()
+        assert next.open_request_queue_alias("out")?.id() != queue.id()
+        assert next.open_key_value_store_alias("keep")?.id() == retained.id()
+    }
+}

@@ -70,7 +70,7 @@ pub fn Dataset.drop(storage: Dataset, mut actor: Actor)
         let path = std.path.join(actor.directory, "datasets/$id")
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
     }
-    actor.aliases = Map.new()
+    forget_aliases(mut actor, "Dataset", id)?
 }
 
 pub fn KeyValueStore.drop(storage: KeyValueStore, mut actor: Actor)
@@ -85,7 +85,7 @@ pub fn KeyValueStore.drop(storage: KeyValueStore, mut actor: Actor)
         let path = std.path.join(actor.directory, "key_value_stores/$id")
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
     }
-    actor.aliases = Map.new()
+    forget_aliases(mut actor, "KeyValueStore", id)?
 }
 
 pub fn RequestQueue.drop(storage: RequestQueue, mut actor: Actor)
@@ -100,5 +100,5 @@ pub fn RequestQueue.drop(storage: RequestQueue, mut actor: Actor)
         let path = std.path.join(actor.directory, "request_queues/$id")
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
     }
-    actor.aliases = Map.new()
+    forget_aliases(mut actor, "RequestQueue", id)?
 }

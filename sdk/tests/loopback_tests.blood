@@ -1,7 +1,7 @@
 namespace apify_sdk
 
 /// The test client sends small fixed-length requests, sometimes in several writes.
-priv fn serve_request(listener: std.os.Fd, status: str, body: str) -> str
+priv fn serve_request(listener: std.os.Fd, status: str, body: str, mime: str = "application/json") -> str
     needs { std.sys.Net } fails { std.sys.IoError }
 {
     let peer = std.sys.Net.accept(listener)?
@@ -19,7 +19,7 @@ priv fn serve_request(listener: std.os.Fd, status: str, body: str) -> str
         if request.len() >= head.len() + 4 + length { break }
     }
     let size = body.len()
-    let headers = "Content-Type: application/json\r\nContent-Length: $size\r\nConnection: close"
+    let headers = "Content-Type: $mime\r\nContent-Length: $size\r\nConnection: close"
     std.sys.Net.send(peer, "HTTP/1.1 $status\r\n$headers\r\n\r\n$body")?
     request
 }

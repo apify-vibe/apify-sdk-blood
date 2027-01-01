@@ -41,6 +41,44 @@ priv fn storage_id_for(actor: Actor, kind: StorageKind, name: str) -> str
     apify_client.storage_segment(storage_field(data, "id")?)?
 }
 
+priv fn alias_scope() -> str needs { std.sys.Env } {
+    let base = std.os.env("APIFY_API_PUBLIC_BASE_URL") ?? "https://api.apify.com"
+    let user = std.os.env("APIFY_USER_ID") ?? ""
+    let scope = std.enc.hex_str(std.crypto.sha256("$base$user"))
+    scope[0..8].clone()
+}
+
+priv fn saved_aliases(actor: Actor) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if actor.get_value("APIFY_STORAGE_ALIASES_MAPPING")? is .Some(saved) { return saved }
+    actor.get_value("__STORAGE_ALIASES_MAPPING")? ?? std.json.object().finish()
+}
+
+/// Remove the dropped ID from this account's persisted aliases, including after a restart.
+priv fn forget_aliases(mut actor: Actor, kind: str, id: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    actor.aliases = Map.new()
+    // Dropping the default store already removed both mapping records.
+    if kind == "KeyValueStore" && actor.open_key_value_store()?.id() == id { return }
+    let mapping = saved_aliases(actor)?
+    let .Object { keys, values } = mapping else { fail storage_error("Invalid storage alias mapping") }
+    let scope = alias_scope()
+    let changed = false
+    let kept = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i].starts_with("$kind,") && keys[i].ends_with(",$scope") && values[i].as_str() == .Some(id.clone()) {
+            changed = true
+            continue
+        }
+        kept.push(keys[i], values[i].clone())
+    }
+    if changed { actor.set_value("APIFY_STORAGE_ALIASES_MAPPING", kept.finish())? }
+}
+
 /// Aliases without a declared ID get an unnamed storage for this run.
 priv fn storage_alias(mut actor: Actor, collection: str, group: str, alias: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -53,10 +91,7 @@ priv fn storage_alias(mut actor: Actor, collection: str, group: str, alias: str)
         "key-value-stores" => "KeyValueStore"
         _ => "RequestQueue"
     }
-    let base = std.os.env("APIFY_API_PUBLIC_BASE_URL") ?? "https://api.apify.com"
-    let user = std.os.env("APIFY_USER_ID") ?? ""
-    let scope = std.enc.hex_str(std.crypto.sha256("$base$user"))
-    let key = "$kind,$name,${scope[0..8]}"
+    let key = "$kind,$name,${alias_scope()}"
     if actor.aliases.get_cloned_str(key) is .Some(id) { return id.clone() }
     let raw = std.os.env("ACTOR_STORAGES_JSON") ?? "{}"
     let declared = std.json.Value.parse(raw) catch { _ => fail storage_error("Invalid storage aliases") }
@@ -64,10 +99,7 @@ priv fn storage_alias(mut actor: Actor, collection: str, group: str, alias: str)
     if (try group_data.get(name)) is .Ok(_) {
         return apify_client.storage_segment(storage_field(group_data, name)?)?
     }
-    let record = "APIFY_STORAGE_ALIASES_MAPPING"
-    let saved = actor.get_value(record)?
-    let legacy: Option<std.json.Value> = if saved is .None { actor.get_value("__STORAGE_ALIASES_MAPPING")? } else { .None }
-    let mapping = saved ?? (legacy ?? std.json.object().finish())
+    let mapping = saved_aliases(actor)?
     let .Object { keys, values } = mapping else { fail storage_error("Invalid storage alias mapping") }
     if (try mapping.get(key)) is .Ok(_) {
         let restored = apify_client.storage_segment(storage_field(mapping, key)?)?
@@ -80,7 +112,7 @@ priv fn storage_alias(mut actor: Actor, collection: str, group: str, alias: str)
     let merged = std.json.object()
     for i in 0..keys.len() { merged.push(keys[i], values[i].clone()) }
     merged.push(key, .Str(id.clone()))
-    actor.set_value(record, merged.finish())?
+    actor.set_value("APIFY_STORAGE_ALIASES_MAPPING", merged.finish())?
     actor.aliases.insert(key, id.clone())
     id
 }
