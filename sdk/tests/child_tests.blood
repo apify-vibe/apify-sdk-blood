@@ -11,6 +11,7 @@ test "Actor and task starts return immediately and calls poll until the run stop
         let done = r#"{"data":{"id":"child","status":"SUCCEEDED"}}"#
         let input = std.json.Value.parse(r#"{"value":1}"#)?
         let options = ChildOptions {}
+        actor.configure_children(ChildTracking { persist: false })?
         options.query.insert("build", "alpha&x")
         assert (try actor.start("../other")) is .Err(_)
         scope {
@@ -70,9 +71,9 @@ test "Named children survive restarts, reject changed input and abort with the p
             let created = try actor.start("other", .Null, options)
             let seen = server.join()?
             let _ = created?
-            assert seen[0].starts_with("GET /v2/key-value-stores/kv/records/BLOOD_CHILD_RUNS HTTP")
+            assert seen[0].starts_with("GET /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS HTTP")
             assert seen[1].starts_with("POST /v2/actors/other/runs HTTP")
-            assert seen[2].starts_with("PUT /v2/key-value-stores/kv/records/BLOOD_CHILD_RUNS HTTP")
+            assert seen[2].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS HTTP")
             let record = seen[2].split("\r\n\r\n")[1].clone()
             let restored = Actor.loopback(port)
             let reuse = fork {
@@ -124,6 +125,68 @@ test "Charged pushes validate before billing and keep ambiguous reservations out
             assert manager.pricing.configured && manager.pricing.prices.get_cloned_str("page") == .Some(3)
             assert manager.confirmed_microusd == 3 && manager.remaining_microusd == 1
             assert actor.get_charged_event_count("page") == 1 && manager.chargeable.get_cloned_str("page") == .Some(0)
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "Child tracking stores every run, limits starts, memoizes canonical inputs and resumes log output" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { max_concurrent: 1, auto_memoize: true })?
+        let running = r#"{"data":{"id":"first","status":"RUNNING"}}"#
+        let done = r#"{"data":{"id":"first","status":"SUCCEEDED"}}"#
+        let row = std.json.Value.parse(r#"{"b":2,"a":1}"#)?
+        let same = std.json.Value.parse(r#"{"a":1,"b":2}"#)?
+        for bad in ["", "a.b", "two words", "a/b", "1234567890123456789012345678901234567890123456789012345678901234"] {
+            assert (try actor.start("other", row, ChildOptions { run_name: .Some(bad.clone()) })) is .Err(_)
+        }
+        scope {
+            let begin = fork {
+                let _ = serve_request(listener, "404 Not Found", "{}")?
+                let _ = serve_request(listener, "201 Created", running)?
+                serve_request(listener, "200 OK", "{}")?
+            }
+            let started = try actor.start("other", row)
+            let saved = begin.join()?
+            let _ = started?
+            assert saved.contains("implicit:") && saved.contains("\"runs\"")
+            let reuse = fork {
+                let get = serve_request(listener, "200 OK", running)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                get
+            }
+            let previous = try actor.start("other", same)
+            let request = reuse.join()?
+            let _ = previous?
+            assert request.starts_with("GET /v2/actor-runs/first HTTP")
+            let next = fork {
+                let poll = serve_request(listener, "200 OK", done)?
+                let _ = serve_request(listener, "201 Created", r#"{"data":{"id":"second","status":"RUNNING"}}"#)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                poll
+            }
+            let new_run = try actor.start_task("task")
+            let check = next.join()?
+            let _ = new_run?
+            assert check.starts_with("GET /v2/actor-runs/first?waitForFinish=1 HTTP")
+            let before = fork {
+                let _ = serve_request(listener, "200 OK", "one\n")?
+                serve_request(listener, "200 OK", "{}")?
+            }
+            let first = try actor.child_log("first")
+            let _ = before.join()?
+            assert first? == "one\n"
+            let after = fork {
+                let _ = serve_request(listener, "200 OK", "one\ntwo\n")?
+                serve_request(listener, "200 OK", "{}")?
+            }
+            let second = try actor.child_log("first")
+            let updated = after.join()?
+            assert second? == "two\n" && updated.contains("\"logBytes\":8")
         }
     }
 }

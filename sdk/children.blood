@@ -8,6 +8,9 @@ pub struct ChildRun {
     pub abort_with_parent: bool
     pub run_name: Option<str> = .None
     pub checksum: Option<str> = .None
+    pub implicit: bool = false
+    pub log_bytes: u64 = 0
+    pub log_fingerprint: str = ""
 }
 
 pub struct ChildOptions {
@@ -51,9 +54,9 @@ priv fn start_path(task: bool, target: str, options: ChildOptions) -> str fails 
     path
 }
 
-priv fn child_index(actor: Actor, name: str) -> Option<u64> {
+priv fn child_index(actor: Actor, name: str, implicit: bool) -> Option<u64> {
     for i in 0..actor.children.len() {
-        if actor.children[i].run_name is .Some(stored) && stored == name { return .Some(i) }
+        if actor.children[i].run_name is .Some(stored) && stored == name && actor.children[i].implicit == implicit { return .Some(i) }
     }
     .None
 }
@@ -69,7 +72,38 @@ priv fn active_child(status: str) -> bool {
     status == "RUNNING" || status == "READY" || status == "TIMING-OUT" || status == "ABORTING"
 }
 
-priv const REGISTRY_KEY: str = "BLOOD_CHILD_RUNS"
+priv const REGISTRY_KEY: str = "APIFY_ACTOR_CHILD_RUNS"
+
+@derive(Copy)
+pub struct ChildTracking {
+    pub max_concurrent: u64 = 0
+    pub auto_memoize: bool = false
+    pub persist: bool = true
+}
+
+pub fn Actor.configure_children(mut actor: Actor, options: ChildTracking)
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.children_loaded || !actor.children.is_empty() || (!options.persist && (options.auto_memoize || options.max_concurrent > 0)) {
+        fail apify_client.ActorError { message: "Invalid child run configuration" }
+    }
+    actor.track_children = options.persist
+    actor.auto_memoize = options.auto_memoize
+    actor.child_limit = options.max_concurrent
+}
+
+priv fn checked_run_name(name: str) -> str fails { apify_client.ActorError } {
+    if name.len() > 63 { fail apify_client.ActorError { message: "Child run name exceeds 63 bytes" } }
+    apify_client.storage_segment(name)?
+}
+
+priv fn child_key(record: ChildRun) -> str {
+    if record.run_name is .Some(name) {
+        return if record.implicit { "implicit:$name" } else { "name:$name" }
+    }
+    "run:${record.run_id}"
+}
 
 /// One writer per run. A failed registry read must never trigger a replacement run.
 pub fn Actor.load_child_runs(mut actor: Actor)
@@ -77,19 +111,31 @@ pub fn Actor.load_child_runs(mut actor: Actor)
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
-    if actor.children_loaded { return }
-    let store = if actor.loopback_port is .Some(_) { "kv" } else {
-        apify_client.storage_segment(std.os.env("ACTOR_DEFAULT_KEY_VALUE_STORE_ID") ?? (std.os.env("APIFY_DEFAULT_KEY_VALUE_STORE_ID") ?? ""))?
-    }
-    let response = sdk_request(actor, .Get, "key-value-stores/$store/records/$REGISTRY_KEY")?
-    if response.status != 404 {
-        if !response.is_ok() { fail apify_client.ActorError { message: "Could not read child registry" } }
-        let .Ok(records) = try response.json<Vec<ChildRun>>() else { fail apify_client.ActorError { message: "Invalid child registry" } }
-        for record in records {
-            let _ = apify_client.storage_segment(record.run_id)?
-            if record.run_name is .None && !record.abort_with_parent { fail apify_client.ActorError { message: "Invalid child record" } }
+    if actor.children_loaded || !actor.track_children { return }
+    let value = read_sdk_record(actor, REGISTRY_KEY)?
+    if !value.is_null() {
+        let .Object { keys, values } = value.get("runs") ?? .Null else {
+            fail apify_client.ActorError { message: "Invalid child registry" }
         }
-        for record in records { actor.children.push(record.clone()) }
+        let records: Vec<ChildRun> = []
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            let .Ok(record) = try std.json.decode<ChildRun>(values[i].encode()) else {
+                fail apify_client.ActorError { message: "Invalid child record" }
+            }
+            let _ = apify_client.storage_segment(record.run_id)?
+            let key = keys[i]
+            if key.starts_with("name:") { record.run_name = .Some(checked_run_name(key[5..].clone())?) }
+            if key.starts_with("implicit:") {
+                record.run_name = .Some(checked_run_name(key[9..].clone())?)
+                record.implicit = true
+            }
+            if child_key(record) != key || !seen.insert(key.clone()) || record.run_id == actor.run_id {
+                fail apify_client.ActorError { message: "Invalid child run key" }
+            }
+            records.push(record)
+        }
+        actor.children = records
     }
     actor.children_loaded = true
 }
@@ -100,11 +146,98 @@ pub fn Actor.save_child_runs(actor: Actor)
 {
     ensure_run(actor)?
     if !actor.children_loaded { return }
-    let records = [child.clone() for child in actor.children if child.run_name is .Some(_) || child.abort_with_parent]
-    let .Ok(value) = try std.json.Value.parse(std.json.encode(records)) else {
-        fail apify_client.ActorError { message: "Could not serialize child registry" }
+    let records = std.json.object()
+    for child in actor.children {
+        let .Ok(value) = try std.json.Value.parse(std.json.encode(child)) else {
+            fail apify_client.ActorError { message: "Could not serialize child registry" }
+        }
+        records.push(child_key(child), value)
     }
-    actor.apify_client()?.set_record(REGISTRY_KEY, value)?
+    let registry = std.json.object()
+    registry.push("runs", records.finish())
+    actor.apify_client()?.set_record(REGISTRY_KEY, registry.finish())?
+}
+
+priv fn await_child_slot(mut actor: Actor)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if actor.child_limit == 0 { return }
+    loop {
+        let count: u64 = 0
+        let first: u64 = 0
+        for i in 0..actor.children.len() {
+            if active_child(actor.children[i].status) {
+                if count == 0 { first = i }
+                count += 1
+            }
+        }
+        if count < actor.child_limit { return }
+        let id = actor.children[first].run_id.clone()
+        let current = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=1")?
+        actor.children[first].status = child_status(current, id)?
+        actor.tick()?
+    }
+}
+
+/// Read the suffix of a trusted child log. If the prefix changed after rotation, return the whole log.
+pub fn Actor.child_log(mut actor: Actor, run_id: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let index = for i in 0..actor.children.len() {
+        if actor.children[i].run_id == run_id { break i }
+    } else { fail apify_client.ActorError { message: "Unknown child run" } }
+    let log = actor.apify_client()?.log(run_id).get()?
+    let offset = actor.children[index].log_bytes
+    let bytes: [u8] = log
+    let same = offset <= bytes.len() && std.enc.hex_str(std.crypto.sha256(bytes[0..offset])) == actor.children[index].log_fingerprint
+    let output = if same { log[offset..].clone() } else { log.clone() }
+    actor.children[index].log_bytes = log.len()
+    actor.children[index].log_fingerprint = std.enc.hex_str(std.crypto.sha256(log))
+    actor.save_child_runs()?
+    output
+}
+
+priv fn canonical_input(value: std.json.Value) -> str {
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = [keys[i].clone() for i in 0..keys.len()]
+        names.sort()
+        let result = "{"
+        for i in 0..names.len() {
+            if i > 0 { result.push(",") }
+            result.push(std.json.encode(names[i]))
+            result.push(":")
+            result.push(canonical_input(value.get(names[i]) ?? .Null))
+        }
+        result.push("}")
+        return result
+    }
+    if value is .List { items } {
+        let result = "["
+        for i in 0..items.len() {
+            if i > 0 { result.push(",") }
+            result.push(canonical_input(items[i]))
+        }
+        result.push("]")
+        return result
+    }
+    value.encode()
+}
+
+priv fn child_checksum(task: bool, target: str, input: std.json.Value, options: ChildOptions) -> str {
+    let request = std.json.object()
+    request.push("id", .Str(target.clone()))
+    request.push("type", .Str(if task { "task" } else { "actor" }))
+    if !input.is_null() { request.push("input", input) }
+    let selected = std.json.object()
+    for name in ["build", "forcePermissionLevel"] {
+        if options.query.get_cloned_str(name) is .Some(value) { selected.push(name, .Str(value.clone())) }
+    }
+    if options.webhooks is .Some(hooks) && hooks.len() > 0 { selected.push("webhooks", hooks) }
+    let checked = selected.finish()
+    if checked.len() > 0 { request.push("options", checked) }
+    std.enc.hex_str(std.crypto.sha256(canonical_input(request.finish())))
 }
 
 priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.Value, options: ChildOptions, wait: bool) -> std.json.Value
@@ -114,13 +247,15 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
     ensure_run(actor)?
     if actor.events.finished { fail apify_client.ActorError { message: "Cannot start children during shutdown" } }
     let path = start_path(task, target, options)?
-    let checksum = std.enc.hex_str(std.crypto.sha256("$path\n${input.encode()}"))
-    let persistent = options.run_name is .Some(_) || options.abort_with_parent
-    if options.run_name is .Some(name) && name.trim().is_empty() {
-        fail apify_client.ActorError { message: "Empty child run name" }
+    let checksum = child_checksum(task, target, input, options)
+    let implicit = actor.auto_memoize && options.run_name is .None
+    let name: Option<str> = if implicit { .Some(checksum[0..63].clone()) } else { options.run_name.clone() }
+    if name is .Some(label) { let _ = checked_run_name(label)? }
+    if !actor.track_children && (name is .Some(_) || options.abort_with_parent) {
+        fail apify_client.ActorError { message: "Named or linked child runs require tracking" }
     }
-    if persistent { actor.load_child_runs()? }
-    let existing: Option<u64> = if options.run_name is .Some(name) { child_index(actor, name) } else { .None }
+    actor.load_child_runs()?
+    let existing: Option<u64> = if name is .Some(key) { child_index(actor, key, implicit) } else { .None }
     let index = existing ?? actor.children.len()
     let run = if existing is .Some(i) {
         if actor.children[i].checksum != .Some(checksum.clone()) {
@@ -132,14 +267,15 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         if options.abort_with_parent { actor.children[i].abort_with_parent = true }
         current
     } else {
+        await_child_slot(mut actor)?
         let started = sdk_data(actor, .Post, path, .Some(input.clone()))?
         let id = apify_client.storage_segment((started.get("id") ?? .Null).as_str() ?? "")?
         let status = child_status(started, id)?
-        actor.children.push(ChildRun { run_id: id, status, run_name: options.run_name.clone(),
+        actor.children.push(ChildRun { run_id: id, status, run_name: name, implicit,
             abort_with_parent: options.abort_with_parent, checksum: .Some(checksum.clone()) })
         started
     }
-    if persistent { actor.save_child_runs()? }
+    actor.save_child_runs()?
     if !wait { return run }
     let id = actor.children[index].run_id.clone()
     let start = std.sys.Clock.now()
@@ -152,7 +288,7 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         actor.children[index].status = child_status(run, id)?
         actor.tick()?
     }
-    if persistent { actor.save_child_runs()? }
+    actor.save_child_runs()?
     run
 }
 
