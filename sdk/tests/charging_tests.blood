@@ -95,3 +95,38 @@ test "charges submit only affordable units and retain ambiguous reservations" {
         actor.exit()
     }
 }
+
+@timeout(ms: 10000)
+test "push_data_with_charging reports default dataset limit reached when event_name is empty and limit is 0" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let prices: Map<str, u64> = Map.new()
+        prices.insert(DEFAULT_DATASET_EVENT.clone(), 5_000)
+        actor.configure_charging(5_000, move prices)?
+        let row = std.json.Value.parse(r#"{"ok":true}"#)?
+        scope {
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let first = try actor.push_data_with_charging([row.clone(), row.clone()])
+            let req = server.join()?
+            assert req.starts_with("POST /v2/datasets/ds/items HTTP")
+            let done = first?
+            assert done.charged_count == 1 && done.remaining_microusd == 0 && done.event_charge_limit_reached
+            // Budget is now exhausted; empty event_name with limit == 0 still reports limit reached without HTTP calls.
+            let blocked = actor.push_data_with_charging([row.clone()])?
+            assert blocked.charged_count == 0 && blocked.event_charge_limit_reached
+        }
+        std.sim.Env.set_var("ACTOR_TEST_PAY_PER_EVENT", "true")
+        std.sim.Env.set_var("ACTOR_MAX_TOTAL_CHARGE_USD", "1")
+        let simulated = Actor.init()?
+        // When default dataset item is not priced in test_mode, limit is not reached.
+        let free_push = simulated.push_data_with_charging([row.clone()])?
+        assert free_push.charged_count == 0 && !free_push.event_charge_limit_reached
+        // When default dataset item is priced and budget is exhausted in test_mode, limit reached is reported.
+        simulated.billing.prices.insert(DEFAULT_DATASET_EVENT.clone(), 2_000_000)
+        let sim_blocked = simulated.push_data_with_charging([row.clone()])?
+        assert sim_blocked.charged_count == 0 && sim_blocked.event_charge_limit_reached
+    }
+}

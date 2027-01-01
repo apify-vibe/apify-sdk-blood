@@ -2,26 +2,88 @@ namespace apify_sdk
 
 priv const STATE_KEY: str = "APIFY_ACTOR_CHARGING_STATE"
 
+priv fn digits_to_u64(digits: [u8]) -> u64 fails { apify_client.ActorError } {
+    let bad = apify_client.ActorError { message: "Expected a nonnegative microdollar amount" }
+    let total: u64 = 0
+    for b in digits {
+        if b < '0' || b > '9' { fail bad.clone() }
+        let digit = (b - '0').to_u64()
+        if total > (u64.MAX - digit) / 10 { fail bad.clone() }
+        total = total * 10 + digit
+    }
+    total
+}
+
 /// Refuse unrepresentable USD prices rather than round them down.
+/// Supports decimal and scientific notation (e.g., 1e-6, 1.5e-5, 5E-5, 1e+2).
 priv fn usd_to_micros(value: std.json.Value, budget_limit: bool = false) -> u64 fails { apify_client.ActorError } {
     let bad = apify_client.ActorError { message: "Expected a nonnegative microdollar amount" }
     if !value.is_number() { fail bad.clone() }
-    let parts = value.encode().split(".")
-    let whole = std.num.parse_u64(parts[0]) catch { _ => fail bad.clone() }
-    let fraction = if parts.len() == 1 { "" } else { parts[1].clone() }
-    if fraction.len() > 6 {
-        // Only a cap may lose precision. Check the entire fraction before
-        // truncation so an exponent cannot silently increase the limit.
-        if !budget_limit || fraction.contains("e") || fraction.contains("E") { fail bad.clone() }
-        fraction = fraction[0..6].clone()
+    let raw = std.text.ascii_lower_str(value.encode())
+    if raw.is_empty() || raw.starts_with("-") { fail bad.clone() }
+    let exp_parts = raw.split("e")
+    if exp_parts.len() > 2 { fail bad.clone() }
+    let exp: i64 = if exp_parts.len() == 2 {
+        let exp_str = exp_parts[1]
+        if exp_str.is_empty() { fail bad.clone() }
+        let sign: i64 = if exp_str.starts_with("-") { -1 } else { 1 }
+        let mag_str = if exp_str.starts_with("-") || exp_str.starts_with("+") {
+            exp_str[1..exp_str.len()].clone()
+        } else { exp_str.clone() }
+        if mag_str.is_empty() { fail bad.clone() }
+        let mag_bytes: [u8] = mag_str
+        let mag: u64 = 0
+        for b in mag_bytes {
+            if b < '0' || b > '9' { fail bad.clone() }
+            if mag < 1_000_000_000 { mag = mag * 10 + (b - '0').to_u64() }
+        }
+        if mag >= 1_000_000_000 { sign * 1_000_000_000 } else { sign * mag.to_i64() }
+    } else { 0i64 }
+    let dec_parts = exp_parts[0].split(".")
+    if dec_parts.len() > 2 { fail bad.clone() }
+    let whole_str = dec_parts[0]
+    let frac_str = if dec_parts.len() == 2 { dec_parts[1] } else { "" }
+    if whole_str.is_empty() || (dec_parts.len() == 2 && frac_str.is_empty()) { fail bad.clone() }
+    let all_digits: Vec<u8> = []
+    let whole_bytes: [u8] = whole_str
+    for b in whole_bytes {
+        if b < '0' || b > '9' { fail bad.clone() }
+        all_digits.push(b)
     }
-    while fraction.len() < 6 { fraction.push("0") }
-    let micro = std.num.parse_u64(fraction) catch { _ => fail bad.clone() }
-    if whole > (u64.MAX - micro) / 1_000_000 { fail bad.clone() }
-    whole * 1_000_000 + micro
+    let frac_bytes: [u8] = frac_str
+    for b in frac_bytes {
+        if b < '0' || b > '9' { fail bad.clone() }
+        all_digits.push(b)
+    }
+    let first: u64 = 0
+    while first < all_digits.len() && all_digits[first] == '0' { first += 1 }
+    if first == all_digits.len() { return 0 }
+    let sig: Vec<u8> = [all_digits[i] for i in first..all_digits.len()]
+    let shift = exp - frac_str.len().to_i64() + 6
+    if shift >= 0 {
+        if shift > 20 { fail bad.clone() }
+        let micros = digits_to_u64(sig)?
+        for _ in 0..shift.to_u64() {
+            if micros > u64.MAX / 10 { fail bad.clone() }
+            micros *= 10
+        }
+        return micros
+    }
+    let drop = (-shift).to_u64()
+    let keep_len = if drop >= sig.len() { 0u64 } else { sig.len() - drop }
+    let has_nonzero_tail = false
+    for i in keep_len..sig.len() {
+        if sig[i] != '0' { has_nonzero_tail = true }
+    }
+    // Only a budget cap may truncate sub-microdollar non-zero digits.
+    if has_nonzero_tail && !budget_limit { fail bad.clone() }
+    if keep_len == 0 { return 0 }
+    let kept: Vec<u8> = [sig[i] for i in 0..keep_len]
+    digits_to_u64(kept)?
 }
 
 priv fn restore_counts(mut budget: ChargeBudget, counts: std.json.Value) fails { apify_client.ActorError } {
+    if counts.is_null() { return }
     let .Object { keys, values } = counts else { fail apify_client.ActorError { message: "Invalid charged event counts" } }
     for i in 0..keys.len() {
         let .Some(count) = values[i].as_u64() else { fail apify_client.ActorError { message: "Invalid event count" } }
@@ -35,6 +97,74 @@ priv fn restore_counts(mut budget: ChargeBudget, counts: std.json.Value) fails {
         budget.remaining = budget.maximum - std.num.min(budget.maximum, budget.confirmed)
         budget.counts.insert(keys[i].clone(), count)
     }
+}
+
+priv fn parse_ppe_events(pricing: std.json.Value, mut budget: ChargeBudget) fails { apify_client.ActorError } {
+    let pricing_per_event = pricing.get("pricingPerEvent") ?? .Null
+    if !pricing_per_event.is_null() && !pricing_per_event.is_object() {
+        fail apify_client.ActorError { message: "Missing run event prices" }
+    }
+    let raw_events = pricing_per_event.get("actorChargeEvents") ?? .Null
+    let events = if raw_events.is_null() { std.json.object().finish() } else { raw_events }
+    let .Object { keys, values } = events else { fail apify_client.ActorError { message: "Missing run event prices" } }
+    for i in 0..keys.len() {
+        if keys[i].trim().is_empty() || budget.prices.contains_str(keys[i]) || budget.tiered.contains(keys[i]) {
+            fail apify_client.ActorError { message: "Invalid event name" }
+        }
+        if !values[i].is_object() { fail apify_client.ActorError { message: "Invalid event price" } }
+        let flat = values[i].get("eventPriceUsd") ?? .Null
+        if flat.is_null() {
+            if !budget.tiered.insert(keys[i].clone()) { fail apify_client.ActorError { message: "Repeated event name" } }
+            continue
+        }
+        let amount = usd_to_micros(flat)?
+        budget.prices.insert(keys[i].clone(), amount)
+    }
+}
+
+/// The pricing history includes scheduled future changes, so pick the latest entry
+/// with `startedAt <= now` rather than the last entry in the list.
+priv fn select_effective_pricing(pricing_infos: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock } fails { apify_client.ActorError }
+{
+    if pricing_infos.is_null() { return .Null }
+    let .List { items } = pricing_infos else { fail apify_client.ActorError { message: "Invalid Actor pricing info" } }
+    let now = std.sys.Clock.wall()
+    let selected: std.json.Value = .Null
+    let selected_at = now
+    for i in 0..items.len() {
+        if !items[i].is_object() { fail apify_client.ActorError { message: "Invalid Actor pricing info" } }
+        let .Some(started_raw) = (items[i].get("startedAt") ?? .Null).as_str() else {
+            fail apify_client.ActorError { message: "Invalid Actor pricing info" }
+        }
+        let started = std.time.parse_rfc3339(started_raw) catch {
+            _ => fail apify_client.ActorError { message: "Invalid Actor pricing info" }
+        }
+        if std.time.between(started, now).ns < 0 { continue }
+        if selected.is_null() || std.time.between(selected_at, started).ns >= 0 {
+            selected = items[i].clone()
+            selected_at = started
+        }
+    }
+    selected
+}
+
+priv fn restore_multi_tenant_charging(mut actor: Actor, pricing: std.json.Value) fails { apify_client.ActorError } {
+    ensure_run(actor)?
+    if actor.billing.configured { fail apify_client.ActorError { message: "Charge budget already configured" } }
+    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT") {
+        actor.billing = ChargeBudget { multi_tenant: true, non_metered: true, multi_tenant_catalog: true }
+        return
+    }
+    let budget = ChargeBudget {
+        configured: true
+        multi_tenant: true
+        multi_tenant_catalog: true
+        maximum: u64.MAX
+        remaining: u64.MAX
+    }
+    parse_ppe_events(pricing, mut budget)?
+    actor.billing = budget
 }
 
 /// Restore counts from the platform and a saved checkpoint, taking the higher count per event.
@@ -58,23 +188,13 @@ pub fn Actor.restore_charging(mut actor: Actor, run: std.json.Value, saved: std.
     let cap = options.get("maxTotalChargeUsd") ?? .Null
     // Match Python: absent means uncapped. An explicit zero never grants spending.
     let maximum = if cap.is_null() { u64.MAX } else { usd_to_micros(cap, true)? }
-    let pricing_per_event = pricing.get("pricingPerEvent") ?? .Null
-    let events = pricing_per_event.get("actorChargeEvents") ?? std.json.object().finish()
-    let .Object { keys, values } = events else { fail apify_client.ActorError { message: "Missing run event prices" } }
     let budget = ChargeBudget { configured: true, maximum, remaining: maximum, persistent: true }
-    for i in 0..keys.len() {
-        if keys[i].trim().is_empty() || budget.prices.contains_str(keys[i]) || budget.tiered.contains(keys[i]) { fail apify_client.ActorError { message: "Invalid event name" } }
-        if !values[i].is_object() { fail apify_client.ActorError { message: "Invalid event price" } }
-        let flat = values[i].get("eventPriceUsd") ?? .Null
-        if flat.is_null() {
-            if !budget.tiered.insert(keys[i].clone()) { fail apify_client.ActorError { message: "Repeated event name" } }
-            continue
-        }
-        let amount = usd_to_micros(flat)?
-        budget.prices.insert(keys[i].clone(), amount)
-    }
+    parse_ppe_events(pricing, mut budget)?
     if (try run.get("chargedEventCounts")) is .Ok(counts) { restore_counts(mut budget, counts)? }
-    if !saved.is_null() { restore_counts(mut budget, saved.get("chargedEventCounts") ?? .Null)? }
+    if !saved.is_null() {
+        if !saved.is_object() { fail apify_client.ActorError { message: "Invalid charged event counts" } }
+        restore_counts(mut budget, saved.get("chargedEventCounts") ?? .Null)?
+    }
     actor.billing = budget
 }
 
@@ -83,11 +203,60 @@ pub fn Actor.load_charging(mut actor: Actor)
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
+    if actor.billing.configured { fail apify_client.ActorError { message: "Charge budget already configured" } }
+    if env_non_empty(["APIFY_ACTOR_PRICING_INFO"]) is .Some(raw_pricing)
+        && env_non_empty(["APIFY_CHARGED_ACTOR_EVENT_COUNTS"]) is .Some(raw_counts)
+    {
+        let pricing = std.json.Value.parse(raw_pricing) catch {
+            _ => fail apify_client.ActorError { message: "Invalid APIFY_ACTOR_PRICING_INFO" }
+        }
+        if !pricing.is_null() && !pricing.is_object() {
+            fail apify_client.ActorError { message: "Invalid APIFY_ACTOR_PRICING_INFO" }
+        }
+        let model = (pricing.get("pricingModel") ?? .Null).as_str()
+        let origin = env_non_empty(["APIFY_META_ORIGIN"]) ?? ""
+        // Multi-tenant runs get an empty `{}` snapshot in env; fall through to the run
+        // so they are not misclassified as free Standby runs (matches JS charging.ts).
+        let multi_tenant_candidate = model is .None && origin == "STANDBY"
+        if !multi_tenant_candidate {
+            let counts = std.json.Value.parse(raw_counts) catch {
+                _ => fail apify_client.ActorError { message: "Invalid APIFY_CHARGED_ACTOR_EVENT_COUNTS" }
+            }
+            if !counts.is_null() && !counts.is_object() {
+                fail apify_client.ActorError { message: "Invalid APIFY_CHARGED_ACTOR_EVENT_COUNTS" }
+            }
+            let options = std.json.object()
+            if env_non_empty(["ACTOR_MAX_TOTAL_CHARGE_USD"]) is .Some(raw_cap) {
+                let cap = std.json.Value.parse(raw_cap) catch {
+                    _ => fail apify_client.ActorError { message: "Invalid ACTOR_MAX_TOTAL_CHARGE_USD" }
+                }
+                options.push("maxTotalChargeUsd", cap)
+            }
+            let synthetic = std.json.object()
+            synthetic.push("pricingInfo", pricing)
+            synthetic.push("chargedEventCounts", counts)
+            synthetic.push("options", options.finish())
+            if model != .Some("PAY_PER_EVENT") {
+                return actor.restore_charging(synthetic.finish())?
+            }
+            return actor.restore_charging(synthetic.finish(), read_sdk_record(actor, STATE_KEY)?)?
+        }
+    }
     let run = actor.get_current_run()?
-    let pricing = run.get("pricingInfo") ?? .Null
     let standby = run.get("standby") ?? .Null
-    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT")
-        || ((standby.get("deployment") ?? .Null).as_str() ?? "").starts_with("MULTI_TENANT") {
+    let deployment = (standby.get("deployment") ?? .Null).as_str() ?? ""
+    if deployment.starts_with("MULTI_TENANT") {
+        let actor_id = env_non_empty(["ACTOR_ID", "APIFY_ACTOR_ID", "APIFY_ACT_ID"])
+            ?? ((run.get("actId") ?? .Null).as_str() ?? "")
+        if actor_id.is_empty() {
+            fail apify_client.ActorError { message: "Missing Actor ID for multi-tenant charging" }
+        }
+        let actor_doc = actor.apify_client()?.actor(actor_id).get()?
+        let effective = select_effective_pricing(actor_doc.get("pricingInfos") ?? .Null)?
+        return restore_multi_tenant_charging(mut actor, effective)?
+    }
+    let pricing = run.get("pricingInfo") ?? .Null
+    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT") {
         return actor.restore_charging(run)?
     }
     actor.restore_charging(run, read_sdk_record(actor, STATE_KEY)?)?

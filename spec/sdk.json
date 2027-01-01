@@ -197,6 +197,10 @@
     ["migrating state","migrating state","Actor.is_migrating","lifecycle"],
     ["metamorph(contentType)","metamorph(content_type)","Actor.metamorph","run"],
     ["metamorphAfterSleepMillis","metamorph_after_sleep","Actor.reboot","run"],
-    ["PlatformEventManager close codes","ApifyEventManager close codes","Actor.listen_events","event_stream"]
+    ["PlatformEventManager close codes","ApifyEventManager close codes","Actor.listen_events","event_stream"],
+    ["APIFY_ACTOR_PRICING_INFO / APIFY_CHARGED_ACTOR_EVENT_COUNTS","actor_pricing_info / charged_event_counts","Actor.load_charging","charging_state"],
+    ["Multi-tenant pricingInfos (startedAt <= now)","Multi-tenant pricing_infos (started_at <= now)","Actor.load_charging","charging_state"],
+    ["Multi-tenant chargeServerRequest (tiered and unknown events)","Multi-tenant _charge_server_request (tiered and unknown events)","Actor.charge","charging_state"],
+    ["pushData default dataset limit reached","push_data default dataset limit reached","Actor.push_data_with_charging","charging"]
   ]
 }

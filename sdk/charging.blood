@@ -3,6 +3,7 @@ namespace apify_sdk
 priv struct ChargeBudget {
     configured: bool = false
     multi_tenant: bool = false
+    multi_tenant_catalog: bool = false
     non_metered: bool = false
     test_mode: bool = false
     tiered: Set<str> = Set.new()
@@ -25,7 +26,7 @@ pub struct ChargeResult {
 
 priv fn charge_result(actor: Actor, event: str, count: u64) -> ChargeResult {
     let limits = actor.get_charging_manager().chargeable
-    let blocked = limits.get_cloned_str(event) == .Some(0)
+    let blocked = !actor.billing.multi_tenant && limits.get_cloned_str(event) == .Some(0)
     ChargeResult { charged_count: count, remaining_microusd: actor.remaining_microusd(),
         event_charge_limit_reached: blocked, chargeable_within_limit: limits }
 }
@@ -103,8 +104,15 @@ pub fn Actor.charge(
     if request_id is .Some(id) && id.trim().is_empty() { fail apify_client.ActorError { message: "Missing request ID" } }
     if actor.billing.multi_tenant {
         if event_name.trim().is_empty() || event_name.starts_with("apify-") || actor.billing.stopped
-            || count == 0 || idempotency_key.trim().is_empty() || actor.billing.reserved.contains_str(idempotency_key) {
+            || count == 0 || idempotency_key.is_empty() || idempotency_key.trim() != idempotency_key
+            || !http.is_valid_request_header("Idempotency-Key", idempotency_key)
+            || actor.billing.reserved.contains_str(idempotency_key) {
             fail apify_client.ActorError { message: "Invalid server charge" }
+        }
+        if actor.billing.multi_tenant_catalog
+            && !actor.billing.prices.contains_str(event_name)
+            && !actor.billing.tiered.contains(event_name) {
+            return charge_result(actor, event_name, 0)
         }
         actor.billing.reserved.insert(idempotency_key.clone(), true)
         actor.apify_client()?.charge(actor.run_id, event_name, count, idempotency_key, request_id)?
@@ -186,7 +194,9 @@ pub fn Actor.compute_push_data_limit(actor: Actor, event_name: str, count: u64, 
         }
         price
     }
-    let synthetic = if is_default_dataset { actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT) ?? 0 } else { 0u64 }
+    let synthetic = if is_default_dataset && !actor.billing.multi_tenant {
+        actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT) ?? 0
+    } else { 0u64 }
     if u64.MAX - explicit < synthetic { return 0 }
     let combined = explicit + synthetic
     if combined == 0 { return count }
@@ -202,20 +212,21 @@ pub fn Actor.push_data_with_charging(mut actor: Actor, items: [std.json.Value], 
     for item in items {
         if !item.is_object() { fail apify_client.ActorError { message: "Expected dataset objects" } }
     }
+    let reported_event = if event_name.is_empty() { DEFAULT_DATASET_EVENT } else { event_name }
     if actor.billing.non_metered || (!actor.is_at_home() && !actor.billing.test_mode) {
         for item in items { actor.push_data(item)? }
-        return charge_result(actor, event_name, 0)
+        return charge_result(actor, reported_event, 0)
     }
     if actor.billing.test_mode && !event_name.is_empty() && !actor.billing.prices.contains_str(event_name) {
         actor.billing.prices.insert(event_name.clone(), 1_000_000)
     }
     let limit = actor.compute_push_data_limit(event_name, items.len())?
-    if limit == 0 { return charge_result(actor, event_name, 0) }
+    if limit == 0 { return charge_result(actor, reported_event, 0) }
     if !event_name.is_empty() { let _ = charge_price(actor.billing, event_name, limit, key)? }
     let prefix = [items[i].clone() for i in 0..limit]
     if actor.billing.test_mode {
         for item in prefix { actor.push_data(item)? }
-        if event_name.is_empty() { return charge_result(actor, event_name, 0) }
+        if event_name.is_empty() { return charge_result(actor, reported_event, 0) }
         return actor.charge(event_name, limit, key)?
     }
     let .Ok(batch) = try std.json.Value.parse(std.json.encode(prefix)) else {

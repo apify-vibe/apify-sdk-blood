@@ -115,11 +115,177 @@ test "Local charges can simulate the budget and ordinary writes need no pricing 
     }
 }
 
-test "Decimal caps round down to whole microdollars without discounting prices" {
+test "Decimal and scientific-notation caps round down without discounting prices" {
     let actor = Actor.loopback(1)
-    actor.restore_charging(std.json.Value.parse(r#"{"options":{"maxTotalChargeUsd":0.30000000000000004},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"paid":{"eventPriceUsd":0.1}}}}}"#)?)?
+    actor.restore_charging(std.json.Value.parse(r#"{"options":{"maxTotalChargeUsd":0.30000000000000004},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"paid":{"eventPriceUsd":0.1},"micro":{"eventPriceUsd":1e-6},"sci":{"eventPriceUsd":1.5e-5},"upper":{"eventPriceUsd":5E-5},"big":{"eventPriceUsd":1e+2}}}}}"#)?)?
     assert actor.max_total_charge() == 300000 && actor.chargeable_within_limit("paid")? == 3
+    assert actor.get_pricing_info().prices.get_cloned_str("micro") == .Some(1)
+    assert actor.get_pricing_info().prices.get_cloned_str("sci") == .Some(15)
+    assert actor.get_pricing_info().prices.get_cloned_str("upper") == .Some(50)
+    assert actor.get_pricing_info().prices.get_cloned_str("big") == .Some(100_000_000)
     assert usd_to_micros(std.json.Value.parse("0.00000099")?, true)? == 0
     assert (try usd_to_micros(std.json.Value.parse("0.00000099")?)) is .Err(_)
-    assert (try usd_to_micros(std.json.Value.parse("1.23456789e-5")?, true)) is .Err(_)
+    assert usd_to_micros(std.json.Value.parse("1.23456789e-5")?, true)? == 12
+    assert (try usd_to_micros(std.json.Value.parse("1.23456789e-5")?)) is .Err(_)
+    assert usd_to_micros(std.json.Value.parse("1e-7")?, true)? == 0
+    assert (try usd_to_micros(std.json.Value.parse("1e-7")?)) is .Err(_)
+    assert usd_to_micros(std.json.Value.parse("1.5000000e-5")?)? == 15
+    assert usd_to_micros(std.json.Value.parse("0.00000100")?)? == 1
+    assert usd_to_micros(std.json.Value.parse("0e-100")?)? == 0
+    assert usd_to_micros(std.json.Value.parse("0.0e+300")?)? == 0
+    assert (try usd_to_micros(std.json.Value.parse("-1e-6")?, true)) is .Err(_)
+    assert (try usd_to_micros(std.json.Value.parse("1e20")?, true)) is .Err(_)
+    let sci_cap = Actor.loopback(1)
+    sci_cap.restore_charging(std.json.Value.parse(r#"{"options":{"maxTotalChargeUsd":5E-5},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"sci":{"eventPriceUsd":1.5e-5}}}}}"#)?)?
+    assert sci_cap.max_total_charge() == 50 && sci_cap.chargeable_within_limit("sci")? == 3
+}
+
+test "Null actorChargeEvents and chargedEventCounts restore as empty maps" {
+    let actor = Actor.loopback(1)
+    let run = std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":null}},"chargedEventCounts":null}"#)?
+    let saved = std.json.Value.parse(r#"{"chargedEventCounts":null}"#)?
+    actor.restore_charging(run, saved)?
+    assert actor.get_pricing_info().configured && actor.get_pricing_info().prices.is_empty()
+    assert actor.total_charged() == 0 && actor.remaining_microusd() == u64.MAX
+    let missing_ppe = Actor.loopback(1)
+    missing_ppe.restore_charging(
+        std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":null}}"#)?,
+        std.json.Value.parse("{}")?,
+    )?
+    assert missing_ppe.get_pricing_info().configured && missing_ppe.get_pricing_info().prices.is_empty()
+    let bad_events = Actor.loopback(1)
+    assert (try bad_events.restore_charging(std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":[]}}}"#)?)) is .Err(_)
+    let bad_counts = Actor.loopback(1)
+    assert (try bad_counts.restore_charging(std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT"},"chargedEventCounts":"bad"}"#)?)) is .Err(_)
+    let bad_saved = Actor.loopback(1)
+    assert (try bad_saved.restore_charging(std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT"}}"#)?, std.json.Value.parse("\"bad\"")?)) is .Err(_)
+}
+
+@timeout(ms: 10000)
+test "Env fast path skips run fetch, merges KVS counts, and falls through on STANDBY with empty pricing" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live,
+              std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        std.sim.Env.set_var("APIFY_ACTOR_PRICING_INFO", r#"{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":0.003}}}}"#)
+        std.sim.Env.set_var("APIFY_CHARGED_ACTOR_EVENT_COUNTS", r#"{"page":1}"#)
+        std.sim.Env.set_var("ACTOR_MAX_TOTAL_CHARGE_USD", "0.012")
+        let fast = Actor.loopback(port)
+        scope {
+            let kvs = fork { serve_request(listener, "200 OK", r#"{"chargedEventCounts":{"page":2}}"#)? }
+            let loaded = try fast.load_charging()
+            let request = kvs.join()?
+            loaded?
+            assert request.starts_with("GET /v2/key-value-stores/kv/records/APIFY_ACTOR_CHARGING_STATE HTTP")
+            assert fast.get_charged_event_count("page") == 2
+            assert fast.total_charged() == 6000 && fast.remaining_microusd() == 6000
+        }
+
+        std.sim.Env.set_var("ACTOR_MAX_TOTAL_CHARGE_USD", "0")
+        let capped = Actor.loopback(port)
+        scope {
+            let kvs = fork { serve_request(listener, "404 Not Found", "{}")? }
+            let loaded = try capped.load_charging()
+            let _ = kvs.join()?
+            loaded?
+            assert capped.max_total_charge() == 0 && capped.is_event_charge_limit_reached("page")?
+        }
+
+        std.sim.Env.set_var("APIFY_ACTOR_PRICING_INFO", r#"{"pricingModel":"FLAT_PRICE_PER_MONTH"}"#)
+        std.sim.Env.set_var("APIFY_CHARGED_ACTOR_EVENT_COUNTS", "null")
+        std.sim.Env.set_var("ACTOR_MAX_TOTAL_CHARGE_USD", "")
+        let flat = Actor.loopback(port)
+        flat.load_charging()?
+        assert !flat.get_pricing_info().configured && flat.charge("page", 1, "flat")?.charged_count == 0
+
+        std.sim.Env.set_var("APIFY_ACTOR_PRICING_INFO", "{}")
+        std.sim.Env.set_var("APIFY_CHARGED_ACTOR_EVENT_COUNTS", "{}")
+        std.sim.Env.set_var("APIFY_META_ORIGIN", "STANDBY")
+        std.sim.Env.set_var("ACTOR_ID", "act-env")
+        let standby = Actor.loopback(port)
+        scope {
+            let api = fork {
+                let run_req = serve_request(listener, "200 OK", r#"{"data":{"standby":{"deployment":"MULTI_TENANT_STANDBY"}}}"#)?
+                let actor_req = serve_request(listener, "200 OK", r#"{"data":{"pricingInfos":[{"startedAt":"2025-01-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":1e-5}}}}]}}"#)?
+                [run_req, actor_req]
+            }
+            let loaded = try standby.load_charging()
+            let seen = api.join()?
+            loaded?
+            assert seen[0].starts_with("GET /v2/actor-runs/run1 HTTP")
+            assert seen[1].starts_with("GET /v2/actors/act-env HTTP")
+            assert standby.get_pricing_info().multi_tenant && standby.get_pricing_info().configured
+            assert standby.get_pricing_info().prices.get_cloned_str("page") == .Some(10)
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Multi-tenant load_charging selects effective pricingInfos, bills flat and tiered events, and skips unknown or non-PPE" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let run_mt = r#"{"data":{"actId":"act-mt","standby":{"deployment":"MULTI_TENANT_STANDBY"}}}"#
+        let actor_ppe = r#"{"data":{"pricingInfos":[{"startedAt":"2020-01-01T00:00:00.000Z","pricingModel":"FREE"},{"startedAt":"2025-06-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":1.5e-5},"tier":{}}}},{"startedAt":"2023-01-01T00:00:00.000Z","pricingModel":"FLAT_PRICE_PER_MONTH"},{"startedAt":"2099-01-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"future":{"eventPriceUsd":0.5}}}}]}}"#
+        let server = Actor.loopback(port)
+        scope {
+            let init_reqs = fork {
+                let r1 = serve_request(listener, "200 OK", run_mt)?
+                let r2 = serve_request(listener, "200 OK", actor_ppe)?
+                [r1, r2]
+            }
+            let loaded = try server.load_charging()
+            let seen = init_reqs.join()?
+            loaded?
+            assert seen[0].starts_with("GET /v2/actor-runs/run1 HTTP")
+            assert seen[1].starts_with("GET /v2/actors/act-mt HTTP")
+            let info = server.get_pricing_info()
+            assert info.configured && info.multi_tenant && info.max_total_microusd == u64.MAX
+            assert info.prices.get_cloned_str("page") == .Some(15) && info.prices.len() == 1
+            // Unknown and future-only events skip /charge without failing or reserving.
+            let skipped = server.charge("unknown", 1, "u1", .Some("req1"))?
+            assert skipped.charged_count == 0 && !skipped.event_charge_limit_reached
+            let future = server.charge("future", 1, "u1", .Some("req1"))?
+            assert future.charged_count == 0 && !future.event_charge_limit_reached
+            assert (try server.charge("unknown", 1, "u2")) is .Err(_)
+            assert (try server.charge("apify-default-dataset-item", 1, "u3", .Some("req1"))) is .Err(_)
+
+            let bills = fork {
+                let b1 = serve_request(listener, "201 Created", "{}")?
+                let b2 = serve_request(listener, "201 Created", "{}")?
+                [b1, b2]
+            }
+            let flat_res = try server.charge("page", 2, "k1", .Some("req1"))
+            let tier_res = try server.charge("tier", 3, "k2", .Some("req2"))
+            let requests = bills.join()?
+            let flat_done = flat_res?
+            let tier_done = tier_res?
+            assert flat_done.charged_count == 2 && !flat_done.event_charge_limit_reached
+            assert tier_done.charged_count == 3 && !tier_done.event_charge_limit_reached
+            assert requests[0].contains("\"eventName\":\"page\"") && requests[0].contains("\"requestId\":\"req1\"")
+            assert requests[1].contains("\"eventName\":\"tier\"") && requests[1].contains("\"requestId\":\"req2\"")
+            assert server.total_charged() == 0
+            // Multi-tenant does not persist per-run counts to KVS.
+            server.flush_charging()?
+        }
+
+        let actor_future_only = r#"{"data":{"pricingInfos":[{"startedAt":"2099-01-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":0.01}}}}]}}"#
+        let non_ppe = Actor.loopback(port)
+        scope {
+            let init_reqs = fork {
+                let _ = serve_request(listener, "200 OK", run_mt)?
+                serve_request(listener, "200 OK", actor_future_only)?
+            }
+            let loaded = try non_ppe.load_charging()
+            let _ = init_reqs.join()?
+            loaded?
+            assert !non_ppe.get_pricing_info().configured && non_ppe.get_pricing_info().multi_tenant
+            assert non_ppe.charge("page", 1, "k3")?.charged_count == 0
+        }
+    }
 }
