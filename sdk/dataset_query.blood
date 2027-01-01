@@ -144,6 +144,7 @@ pub fn Dataset.get_page(dataset: Dataset, actor: Actor, query: DatasetQuery) -> 
     let page = DatasetPage { offset: query.offset, limit: query.limit, desc: query.desc }
     if query.limit == 0 { return page }
     let path = query_path(dataset, query)?
+    let _ = dataset.reads.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Get, path)?
         let .List { items } = checked_json(response)? else { fail storage_error("Expected dataset array") }

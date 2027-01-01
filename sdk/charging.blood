@@ -221,15 +221,7 @@ pub fn Actor.push_data_with_charging(mut actor: Actor, items: [std.json.Value], 
     let .Ok(batch) = try std.json.Value.parse(std.json.encode(prefix)) else {
         fail apify_client.ActorError { message: "Cannot encode dataset items" }
     }
-    let price = actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT) ?? 0
-    // A lost response can hide a committed write. Keep its reservation pending for reconciliation.
-    actor.billing.remaining -= price * limit
-    actor.apify_client()?.push_data(batch)?
-    if price > 0 {
-        let total = actor.get_charged_event_count(DEFAULT_DATASET_EVENT) + limit
-        actor.billing.counts.insert(DEFAULT_DATASET_EVENT.clone(), total)
-        actor.billing.confirmed += price * limit
-    }
+    push_default_dataset(mut actor, batch, limit)?
     if !event_name.is_empty() { return actor.charge(event_name, limit, key)? }
-    charge_result(actor, DEFAULT_DATASET_EVENT, if price > 0 { limit } else { 0u64 })
+    charge_result(actor, DEFAULT_DATASET_EVENT, if actor.billing.prices.contains_str(DEFAULT_DATASET_EVENT) { limit } else { 0u64 })
 }
