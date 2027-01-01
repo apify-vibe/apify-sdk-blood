@@ -18,6 +18,7 @@ pub struct Actor {
     priv message: Option<str> = .None
     priv billing: ChargeBudget = ChargeBudget {}
     priv events: EventRegistry = EventRegistry {}
+    priv aliases: Map<str, str> = Map.new()
     /// State shared by synchronous event handlers. Persist it explicitly if needed.
     pub event_state: std.json.Value = .Null
 }

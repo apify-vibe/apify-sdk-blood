@@ -1,0 +1,190 @@
+namespace apify_sdk
+
+@derive(std.Json)
+priv struct QueueEntry {
+    request: std.json.Value
+    handled: bool = false
+}
+
+priv fn read_queue(actor: Actor, id: str) -> Vec<QueueEntry>
+    needs { std.sys.Fs } fails { apify_client.ActorError, std.sys.IoError }
+{
+    let path = std.path.join(actor.directory, "request_queues/$id/queue.json")
+    if !std.sys.Fs.exists(path)? { return [] }
+    read_json<Vec<QueueEntry>>(path)?
+}
+
+priv fn save_entries(actor: Actor, id: str, entries: Vec<QueueEntry>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let folder = std.path.join(actor.directory, "request_queues/$id")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic("$folder/queue.json", std.json.encode(entries))?
+}
+
+priv fn updated_request(request: std.json.Value, id: str, handled: bool) -> std.json.Value
+    needs { std.sys.Clock } fails { apify_client.ActorError }
+{
+    let .Object { keys, values } = request else { fail storage_error("Invalid queue request") }
+    let body = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "id" && key != "handledAt" && key != "lockExpiresAt" && key != "lockByClient" {
+            body.push(key, values[i].clone())
+        }
+    }
+    if !id.is_empty() { body.push("id", .Str(id.clone())) }
+    if handled {
+        let now = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%TZ")
+        body.push("handledAt", .Str(now))
+    }
+    body.finish()
+}
+
+pub fn RequestQueue.add_request(queue: RequestQueue, actor: Actor, request: std.json.Value, forefront: bool = false) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let key = storage_field(request, "uniqueKey")?
+    if key.is_empty() || storage_field(request, "url")?.is_empty() { fail storage_error("Missing URL or unique key") }
+    if actor.is_at_home() {
+        let path = "request-queues/${queue.id}/requests?clientKey=${queue.client_key}&forefront=$forefront"
+        let data = sdk_data(actor, .Post, path, .Some(updated_request(request, "", false)?))?
+        return apify_client.storage_segment(storage_field(data, "requestId")?)?
+    }
+    let entries = read_queue(actor, queue.id)?
+    for entry in entries {
+        if storage_field(entry.request, "uniqueKey")? == key { return storage_field(entry.request, "id")? }
+    }
+    let id = "r${entries.len()}"
+    let next = QueueEntry { request: updated_request(request, id, false)? }
+    if forefront { entries.reverse() }
+    entries.push(next)
+    if forefront { entries.reverse() }
+    save_entries(actor, queue.id, entries)?
+    id
+}
+
+pub fn RequestQueue.add_requests(queue: RequestQueue, actor: Actor, requests: [std.json.Value]) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let ids: Vec<str> = []
+    for request in requests { ids.push(queue.add_request(actor, request)?) }
+    ids
+}
+
+pub fn RequestQueue.get_request(queue: RequestQueue, actor: Actor, request_id: str) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(request_id)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Get, "request-queues/${queue.id}/requests/$id")?
+        if response.status == 404 { return .None }
+        let data = checked_json(response)?
+        let .Ok(request) = try data.get("data") else { fail storage_error("Missing queue response") }
+        return .Some(request.clone())
+    }
+    for entry in read_queue(actor, queue.id)? {
+        if storage_field(entry.request, "id")? == id { return .Some(entry.request.clone()) }
+    }
+    .None
+}
+
+priv fn next_available(queue: RequestQueue, actor: Actor, lock: bool, lock_secs: u64) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if actor.is_at_home() {
+        let path = "request-queues/${queue.id}/head"
+        let query = "limit=1&clientKey=${queue.client_key}"
+        let data = if lock {
+            sdk_data(actor, .Post, "$path/lock?$query&lockSecs=$lock_secs")?
+        } else { sdk_data(actor, .Get, "$path?$query")? }
+        let .List { items } = data.get("items") ?? .Null else { fail storage_error("Missing queue items") }
+        if items.len() == 0 { return .None }
+        return .Some(items[0].clone())
+    }
+    for entry in read_queue(actor, queue.id)? {
+        if entry.handled || queue.leased.contains(storage_field(entry.request, "id")?) { continue }
+        return .Some(entry.request.clone())
+    }
+    .None
+}
+
+pub fn RequestQueue.fetch_next_request(mut queue: RequestQueue, actor: Actor, lock_secs: u64 = 60) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if lock_secs == 0 { fail storage_error("Expected a positive lock duration") }
+    let .Some(request) = next_available(queue, actor, true, lock_secs)? else { return .None }
+    let id = apify_client.storage_segment(storage_field(request, "id")?)?
+    let _ = queue.leased.insert(id)
+    .Some(request.clone())
+}
+
+pub fn RequestQueue.is_empty(queue: RequestQueue, actor: Actor) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    next_available(queue, actor, false, 0)? is .None
+}
+
+pub fn RequestQueue.is_finished(queue: RequestQueue, actor: Actor) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if !queue.leased.is_empty() { return false }
+    let count = queue.get_info(actor)?.get("pendingRequestCount") ?? .Null
+    let .Some(pending) = count.as_u64() else { fail storage_error("Missing pending request count") }
+    pending == 0
+}
+
+priv fn finish_request(mut queue: RequestQueue, actor: Actor, request: std.json.Value, handled: bool, forefront: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage_field(request, "id")?)?
+    if !queue.leased.contains(id) { fail storage_error("Request was not fetched by this queue") }
+    let updated = updated_request(request, id, handled)?
+    if actor.is_at_home() {
+        let path = "request-queues/${queue.id}/requests/$id"
+        let query = "clientKey=${queue.client_key}&forefront=$forefront"
+        let _ = sdk_data(actor, .Put, "$path?$query", .Some(updated))?
+        if !handled { check_storage_status(sdk_request(actor, .Delete, "$path/lock?$query")?)? }
+    } else {
+        let entries = read_queue(actor, queue.id)?
+        let index = for i in 0..entries.len() {
+            if storage_field(entries[i].request, "id")? == id { break i }
+        } else { fail storage_error("Missing local request") }
+        if entries[index].handled || storage_field(entries[index].request, "uniqueKey")? != storage_field(request, "uniqueKey")? {
+            fail storage_error("Stale local request")
+        }
+        let _ = entries.remove(index) catch { _ => fail storage_error("Missing queue entry") }
+        if forefront { entries.reverse() }
+        entries.push(QueueEntry { request: updated, handled })
+        if forefront { entries.reverse() }
+        save_entries(actor, queue.id, entries)?
+    }
+    let _ = queue.leased.remove(id)
+}
+
+pub fn RequestQueue.mark_request_handled(mut queue: RequestQueue, actor: Actor, request: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    finish_request(mut queue, actor, request, true, false)?
+}
+
+pub fn RequestQueue.reclaim_request(mut queue: RequestQueue, actor: Actor, request: std.json.Value, forefront: bool = false)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    finish_request(mut queue, actor, request, false, forefront)?
+}
