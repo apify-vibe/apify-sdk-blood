@@ -35,6 +35,10 @@ priv layer AppForStandby: http.App {
 test "standby distinguishes readiness checks from unmatched requests" {
     provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, AppForStandby, Standby } {
         assert Actor.standby_port()? is .None
+        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+            let actor = Actor.init()?
+            assert (try actor.serve_standby(|_ms: u64| -> bool { true })) is .Err(_)
+        }
         std.sim.Env.set_var("ACTOR_STANDBY_PORT", "4567")
         assert Actor.standby_port()? == .Some(4567)
         std.sim.Env.set_var("ACTOR_WEB_SERVER_PORT", "65536")
@@ -62,6 +66,7 @@ test "Actor lifecycle exposes sanitized configuration, terminal status, failure 
         assert actor.configuration().variables.get_cloned_str("ACTOR_ID") == .Some("one")
         assert !Actor.get_env().contains_str("APIFY_TOKEN")
         assert (try Actor.new_client()) is .Err(_)
+        assert (try actor.apify_client()) is .Err(_)
         let _ = actor.on("persistState", record_event)?
         let _ = actor.on("exit", record_event)?
         actor.set_status_message("started")?
@@ -116,3 +121,60 @@ test "Actor updates and terminates runs and registers an ad hoc webhook over loo
         }
     }
 }
+
+@timeout(ms: 10000)
+test "Managed events forward status, finish graceful abort and reboot on migration" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let actor = Actor.loopback(port)
+        let body = r#"{"data":{"id":"run1"}}"#
+        scope {
+            let init = fork {
+                let read = serve_request(listener, "404 Not Found", "{}")?
+                let _ = serve_request(listener, "200 OK", body)?
+                read
+            }
+            let ready = try actor.prepare()
+            let request = init.join()?
+            ready?
+            assert request.contains("APIFY_ACTOR_CHILD_RUNS")
+            let update = fork { serve_request(listener, "200 OK", body)? }
+            let changed = try actor.process_event(r#"{"name":"statusMessage","data":{"message":"working","isStatusMessageTerminal":true}}"#)
+            let message = update.join()?
+            changed?
+            assert message.contains("working") && message.contains("\"isStatusMessageTerminal\":true")
+            let _ = actor.on("exit", record_event)?
+            actor.process_event(r#"{"name":"aborting"}"#)?
+            assert !actor.initialized() && actor.event_state.as_str() == .Some("exit ")
+            let next = Actor.loopback(port)
+            let _ = next.on("persistState", record_event)?
+            let reboot = fork { serve_request(listener, "200 OK", body)? }
+            let moved = try next.process_event(r#"{"name":"migrating"}"#)
+            let restarted = reboot.join()?
+            moved?
+            assert restarted.starts_with("POST /v2/actor-runs/run1/reboot HTTP") && !next.initialized()
+            assert next.event_state.as_str() == .Some("persistState(true) ")
+        }
+    }
+}
+
+test "Event interval configuration, bulk listener removal and explicit default handles" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sim.SimClockStore(), std.sim.SimClock } {
+        std.sim.Env.set_var("APIFY_PERSIST_STATE_INTERVAL_MILLIS", "50")
+        let actor = Actor.init()?
+        let _ = actor.on("persistState", record_event)?
+        std.sim.ClockCtrl.advance(50_000_000)
+        actor.tick()?
+        actor.off_event("persistState")
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        let context = ActorContext.new(move actor)
+        context.set_default_instance(Actor.init()?)
+        context.get_default_instance(check_default)
+    }
+}
+
+priv fn check_default(mut actor: Actor) { assert actor.initialized() }

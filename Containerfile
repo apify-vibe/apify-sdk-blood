@@ -38,5 +38,8 @@ COPY --chown=blood:blood sdk/package.blood ./sdk/
 COPY --chown=blood:blood .actor/package.blood ./.actor/
 RUN blood pkg fetch
 FROM toolchain
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal
+USER blood
 COPY --from=dependencies --chown=blood:blood /opt/blood/pkgs /opt/blood/pkgs
 WORKDIR /work

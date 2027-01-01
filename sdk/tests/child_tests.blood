@@ -12,6 +12,9 @@ test "Actor and task starts return immediately and calls poll until the run stop
         let input = std.json.Value.parse(r#"{"value":1}"#)?
         let options = ChildOptions {}
         actor.configure_children(ChildTracking { persist: false })?
+        actor.load_child_runs()?
+        actor.save_child_runs()?
+        actor.abort_child_runs()?
         options.query.insert("build", "alpha&x")
         assert (try actor.start("../other")) is .Err(_)
         scope {
