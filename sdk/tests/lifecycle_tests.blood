@@ -1,0 +1,118 @@
+namespace apify_sdk
+
+priv fn example_proxy(session: Option<str>) -> str { "http://${session ?? "auto"}:example@proxy.test:8000" }
+
+test "Actor creates validated proxy configurations from each supported source" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        let actor = Actor.init()?
+        let custom = actor.create_proxy_configuration(ProxyOptions { urls: ["https://one.test", "https://two.test"] })?
+        assert custom.initialize()?
+        assert custom.new_proxy_info()?.port == 443
+        assert custom.new_proxy_info()?.hostname == "two.test"
+        let generator = actor.create_proxy_configuration(ProxyOptions { generator: .Some(example_proxy) })?
+        let info = generator.new_proxy_info(.Some("abc"))?
+        assert info.username == "abc" && info.password == "example" && info.port == 8000
+        assert (try actor.create_proxy_configuration(ProxyOptions { country_code: "GB", generator: .Some(example_proxy) })) is .Err(_)
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "proxy.test")
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "8000")
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "a@b")
+        let managed = actor.create_proxy_configuration(ProxyOptions { groups: ["A", "B"], country_code: "gb" })?
+        let details = managed.new_proxy_info()?
+        assert details.groups.len() == 2 && details.country_code == "GB" && details.password == "a@b"
+    }
+}
+
+priv layer AppForStandby: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, "/data", 0)?
+    }
+    fn handle(mut request: http.Request) -> http.Response {
+        if http.unmatched_response(request) is .Some(response) { return response }
+        http.Response.ok("app")
+    }
+}
+
+test "standby distinguishes readiness checks from unmatched requests" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, AppForStandby, Standby } {
+        assert Actor.standby_port()? is .None
+        std.sim.Env.set_var("ACTOR_STANDBY_PORT", "4567")
+        assert Actor.standby_port()? == .Some(4567)
+        std.sim.Env.set_var("ACTOR_WEB_SERVER_PORT", "65536")
+        assert (try Actor.standby_port()) is .Err(_)
+        std.sim.Env.set_var("ACTOR_WEB_SERVER_PORT", "8080")
+        assert Actor.standby_port()? == .Some(8080)
+        for header in ["x-apify-container-standby-readiness-probe", "x-apify-container-server-readiness-probe"] {
+            assert http.call_req(http.TestReq.get("/").header(header, "1")).body_text()? == "ready"
+        }
+        assert http.call_req(http.TestReq.get("/data")).body_text()? == "app"
+        assert !http.call_req(http.TestReq.get("/")).is_ok()
+    }
+}
+
+priv fn fail_work(mut _actor: Actor) -> Result<(), apify_client.ActorError> {
+    .Err(apify_client.ActorError { message: "test failure" })
+}
+
+test "Actor lifecycle exposes sanitized configuration, terminal status, failure and a single exit event" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sim.Env.set_var("ACTOR_ID", "one")
+        let actor = Actor.init()?
+        assert actor.initialized() && actor.exit_code() == 0
+        assert actor.configuration().variables.get_cloned_str("ACTOR_ID") == .Some("one")
+        assert !Actor.get_env().contains_str("APIFY_TOKEN")
+        assert (try Actor.new_client()) is .Err(_)
+        let _ = actor.on("persistState", record_event)?
+        let _ = actor.on("exit", record_event)?
+        actor.set_status_message("started")?
+        assert actor.status_message() == .Some("started")
+        assert actor.fail("stopped", 0)? == 1
+        assert !actor.initialized() && actor.exit_code() == 1
+        assert actor.status_message() == .Some("stopped")
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) exit ")
+        assert Actor.main(fail_work)? == 91
+    }
+}
+
+@timeout(ms: 10000)
+test "Actor updates and terminates runs and registers an ad hoc webhook over loopback" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let body = r#"{"data":{"id":"run1"}}"#
+        scope {
+            let get = fork { serve_request(listener, "200 OK", body)? }
+            let current = try actor.get_current_run()
+            assert get.join()?.starts_with("GET /v2/actor-runs/run1 HTTP")
+            assert current?.get("id")?.as_str() == .Some("run1")
+            let update = fork { serve_request(listener, "200 OK", body)? }
+            let changed = try actor.set_status_message("working")
+            let request = update.join()?
+            changed?
+            assert request.starts_with("PUT /v2/actor-runs/run1 HTTP") && request.contains("working")
+            let register = fork { serve_request(listener, "201 Created", body)? }
+            let added = try actor.add_webhook(Webhook { event_types: ["ACTOR.RUN.SUCCEEDED"], request_url: "https://example.test/ok" })
+            let webhook = register.join()?
+            let _ = added?
+            assert webhook.starts_with("POST /v2/webhooks HTTP")
+            let config = std.json.Value.parse(webhook.split("\r\n\r\n")[1])?
+            assert config.get("isAdHoc")? == .Bool(true)
+            assert config.get("condition")?.get("actorRunId")?.as_str() == .Some("run1")
+            let abort = fork { serve_request(listener, "200 OK", body)? }
+            let aborted = try actor.abort("", true)
+            assert abort.join()?.starts_with("POST /v2/actor-runs/run1/abort?gracefully=true HTTP")
+            let _ = aborted?
+            let resurrect = fork { serve_request(listener, "200 OK", body)? }
+            let revived = try actor.resurrect("run1")
+            assert resurrect.join()?.starts_with("POST /v2/actor-runs/run1/resurrect HTTP")
+            let _ = revived?
+            let finish = fork { serve_request(listener, "200 OK", body)? }
+            let finished = try actor.finish(0, .Some("done"))
+            assert finish.join()?.contains("\"isStatusMessageTerminal\":true")
+            assert finished? == 0
+        }
+    }
+}

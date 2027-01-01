@@ -1,0 +1,39 @@
+namespace apify_sdk
+
+/// Preserve the Python SDK's opaque Scrapy payload and add JSON metadata for the spider.
+/// Use only with a trusted Python process. The spider can resolve callbacks and class names.
+pub fn scrapy_request(record: std.json.Value, annotations: std.json.Value = .Null) -> std.json.Value
+    fails { apify_client.ActorError }
+{
+    let _ = request_url(record, "url")?
+    if ((record.get("uniqueKey") ?? .Null).as_str() ?? "").is_empty() {
+        fail apify_client.ActorError { message: "Missing Scrapy request key" }
+    }
+    let data = record.get("userData") ?? .Null
+    let encoded = (data.get("scrapy_request") ?? .Null).as_str() ?? ""
+    if !(std.json.Value.parse(encoded) ?? .Null).is_object() {
+        fail apify_client.ActorError { message: "Expected a serialized Scrapy request" }
+    }
+    if annotations.is_null() { return record.clone() }
+    let .Object { keys, values } = annotations else { fail apify_client.ActorError { message: "Expected Scrapy annotations" } }
+    let updated = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == "scrapy_request" || keys[i] == "__crawlee" {
+            fail apify_client.ActorError { message: "Reserved Scrapy annotation" }
+        }
+        updated.push(keys[i], values[i].clone())
+    }
+    if data is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            if (try annotations.get(names[i])) is .Err(_) { updated.push(names[i], fields[i].clone()) }
+        }
+    }
+    let result = std.json.object()
+    if record is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            if names[i] != "userData" { result.push(names[i], fields[i].clone()) }
+        }
+    }
+    result.push("userData", updated.finish())
+    result.finish()
+}

@@ -1,0 +1,79 @@
+namespace apify_sdk
+
+@timeout(ms: 10000)
+test "Restored prices and maximum counts cap charged pushes before writing and flush after confirmation" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let run = r#"{"data":{"options":{"maxTotalChargeUsd":0.012},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":0.003},"apify-default-dataset-item":{"eventPriceUsd":0.002}}}},"chargedEventCounts":{"page":1}}}"#
+        let row = std.json.Value.parse(r#"{"ok":true}"#)?
+        scope {
+            let restore = fork {
+                let _ = serve_request(listener, "200 OK", run)?
+                serve_request(listener, "200 OK", r#"{"chargedEventCounts":{"page":2}}"#)?
+            }
+            let loaded = try actor.load_charging()
+            let request = restore.join()?
+            loaded?
+            assert request.starts_with("GET /v2/key-value-stores/kv/records/APIFY_ACTOR_CHARGING_STATE HTTP")
+            assert actor.total_charged() == 6000 && actor.remaining_microusd() == 6000
+            assert actor.compute_push_data_limit("page", 2)? == 1
+            assert actor.compute_push_data_limit("page", 2, false)? == 2
+            assert (try actor.charge("apify-default-dataset-item", 1, "key")) is .Err(_)
+            assert (try actor.push_data_with_charging([row.clone()], "apify-default-dataset-item", "key")) is .Err(_)
+            let store = fork {
+                let write = serve_request(listener, "201 Created", "{}")?
+                let charge = serve_request(listener, "201 Created", "{}")?
+                [write, charge]
+            }
+            let result = try actor.push_data_with_charging([row.clone(), row.clone()], "page", "key")
+            let seen = store.join()?
+            assert seen[0].starts_with("POST /v2/datasets/ds/items HTTP") && seen[0].ends_with(r#"[{"ok":true}]"#)
+            assert seen[1].starts_with("POST /v2/actor-runs/run1/charge HTTP") && seen[1].contains("\"count\":1")
+            assert result?.charged_count == 1 && actor.remaining_microusd() == 1000
+            assert actor.get_charged_event_count("apify-default-dataset-item") == 1
+            assert actor.get_charged_event_count("page") == 3 && actor.total_charged() == 11000
+            assert actor.push_data_with_charging([row.clone()], "page", "more")?.charged_count == 0
+            let save = fork { serve_request(listener, "200 OK", "{}")? }
+            let stopped = try actor.teardown_charging()
+            let saved = save.join()?
+            stopped?
+            assert saved.starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHARGING_STATE HTTP")
+            assert saved.contains("\"page\":3")
+            assert !actor.get_pricing_info().configured
+            assert (try actor.charge("page", 1, "late")) is .Err(_)
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Failed dataset writes never trigger an explicit charge and server Actors charge by request only" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let actor = Actor.loopback(port)
+        actor.configure_charging(10, fixture_prices(3))?
+        let row = std.json.Value.parse("{}")?
+        let server = Actor.loopback(port)
+        server.restore_charging(std.json.Value.parse(r#"{"standby":{"deployment":"MULTI_TENANT_STANDBY"}}"#)?)?
+        assert server.get_pricing_info().multi_tenant
+        assert (try server.push_data_with_charging([row.clone()], "page", "key")) is .Err(_)
+        assert (try server.charge("page", 1, "key")) is .Err(_)
+        scope {
+            let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let rejected = try actor.push_data_with_charging([row.clone()], "page", "first")
+            let write = down.join()?
+            assert rejected is .Err(_) && write.starts_with("POST /v2/datasets/ds/items HTTP")
+            assert actor.total_charged() == 0 && actor.remaining_microusd() == 10
+            let bill = fork { serve_request(listener, "201 Created", "{}")? }
+            let result = try server.charge("page", 1, "key", .Some("request1"))
+            let request = bill.join()?
+            assert request.contains("request1") && result?.charged_count == 1
+            assert server.total_charged() == 0
+        }
+    }
+}

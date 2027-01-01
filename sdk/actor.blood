@@ -8,6 +8,14 @@ pub struct Actor {
     priv closed: bool = false
     priv run_id: str = ""
     priv loopback_port: Option<u16> = .None
+    priv children: Vec<ChildRun> = []
+    priv children_loaded: bool = false
+    priv track_children: bool = true
+    priv auto_memoize: bool = false
+    priv child_limit: u64 = 0
+    priv migrating: bool = false
+    priv final_code: u8 = 0
+    priv message: Option<str> = .None
     priv billing: ChargeBudget = ChargeBudget {}
     priv events: EventRegistry = EventRegistry {}
     priv aliases: Map<str, str> = Map.new()
@@ -20,7 +28,10 @@ pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorErr
     // apify run --input sets ACTOR_INPUT_KEY to __CLI_INPUT.
     let key = std.os.env("ACTOR_INPUT_KEY") ?? (std.os.env("APIFY_INPUT_KEY") ?? "INPUT")
     let directory = std.os.env("APIFY_LOCAL_STORAGE_DIR") ?? "storage"
-    init_actor(home, directory, key)?
+    let actor = init_actor(home, directory, key)?
+    let memoize = std.os.env("APIFY_AUTO_MEMOIZE_CHILD_RUNS") ?? "false"
+    actor.auto_memoize = memoize == "1" || memoize == "true"
+    actor
 }
 
 priv fn init_actor(home: str, directory: str, key: str) -> Actor
@@ -71,6 +82,7 @@ pub fn Actor.push_data(actor: Actor, item: std.json.Value)
 pub fn Actor.exit(mut actor: Actor) {
     if actor.closed { return }
     finish_events(mut actor, false)
+    emit_event(mut actor, ActorEvent { name: "exit" })
     close_actor(mut actor)
 }
 

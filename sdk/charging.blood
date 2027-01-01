@@ -2,7 +2,13 @@ namespace apify_sdk
 
 priv struct ChargeBudget {
     configured: bool = false
+    multi_tenant: bool = false
+    persistent: bool = false
+    stopped: bool = false
     remaining: u64 = 0
+    maximum: u64 = 0
+    confirmed: u64 = 0
+    counts: Map<str, u64> = Map.new()
     prices: Map<str, u64> = Map.new()
     reserved: Map<str, bool> = Map.new()
 }
@@ -15,7 +21,7 @@ pub struct ChargeResult {
 
 /// Set once, in millionths of a US dollar. Use the remaining run budget
 /// after accounting for earlier charges and any other sources of spending.
-pub fn Actor.configure_charging(mut actor: Actor, remaining_microusd: u64, move prices: Map<str, u64>)
+pub fn Actor.configure_charging(mut actor: Actor, remaining_microusd: u64, move prices: Map<str, u64>, multi_tenant: bool = false)
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
@@ -25,7 +31,7 @@ pub fn Actor.configure_charging(mut actor: Actor, remaining_microusd: u64, move 
             fail apify_client.ActorError { message: "Expected a named event with a positive price" }
         }
     }
-    actor.billing = ChargeBudget { configured: true, remaining: remaining_microusd, prices }
+    actor.billing = ChargeBudget { configured: true, multi_tenant, remaining: remaining_microusd, maximum: remaining_microusd, prices }
 }
 
 pub fn Actor.remaining_microusd(actor: Actor) -> u64 {
@@ -34,9 +40,11 @@ pub fn Actor.remaining_microusd(actor: Actor) -> u64 {
 
 /// Reserve before the request. Even if the connection fails, the server may
 /// already have applied the charge. Never automatically retry or release it.
-priv fn reserve_charge(mut budget: ChargeBudget, event_name: str, count: u64, key: str) -> u64
+priv fn charge_price(budget: ChargeBudget, event_name: str, count: u64, key: str) -> u64
     fails { apify_client.ActorError }
 {
+    if event_name.starts_with("apify-") { fail apify_client.ActorError { message: "Synthetic charges are automatic" } }
+    if budget.stopped { fail apify_client.ActorError { message: "Charging already stopped" } }
     if !budget.configured { fail apify_client.ActorError { message: "Set a charge budget first" } }
     if count == 0 || key.is_empty() || key.trim() != key || !http.is_valid_request_header("Idempotency-Key", key) {
         fail apify_client.ActorError { message: "Expected a positive count and an idempotency key" }
@@ -45,6 +53,13 @@ priv fn reserve_charge(mut budget: ChargeBudget, event_name: str, count: u64, ke
     let .Some(price) = budget.prices.get_cloned_str(event_name) else {
         fail apify_client.ActorError { message: "Unknown charge event" }
     }
+    price
+}
+
+priv fn reserve_charge(mut budget: ChargeBudget, event_name: str, count: u64, key: str) -> u64
+    fails { apify_client.ActorError }
+{
+    let price = charge_price(budget, event_name, count, key)?
     // Dividing first guarantees the product fits even when count is u64.MAX.
     let allowed = std.num.min(count, budget.remaining / price)
     if allowed > 0 {
@@ -62,9 +77,123 @@ pub fn Actor.charge(
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
+    if actor.billing.multi_tenant && request_id is .None { fail apify_client.ActorError { message: "Missing server request ID" } }
     if request_id is .Some(id) && id.trim().is_empty() { fail apify_client.ActorError { message: "Missing request ID" } }
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    if actor.billing.multi_tenant {
+        if event_name.trim().is_empty() || event_name.starts_with("apify-") || actor.billing.stopped
+            || count == 0 || idempotency_key.trim().is_empty() || actor.billing.reserved.contains_str(idempotency_key) {
+            fail apify_client.ActorError { message: "Invalid server charge" }
+        }
+        actor.billing.reserved.insert(idempotency_key.clone(), true)
+        client.charge(actor.run_id, event_name, count, idempotency_key, request_id)?
+        return ChargeResult { charged_count: count, remaining_microusd: 0 }
+    }
     let allowed = reserve_charge(mut actor.billing, event_name, count, idempotency_key)?
-    if allowed > 0 { client.charge(actor.run_id, event_name, allowed, idempotency_key, request_id)? }
+    if allowed > 0 {
+        client.charge(actor.run_id, event_name, allowed, idempotency_key, request_id)?
+        let count_now = actor.get_charged_event_count(event_name) + allowed
+        actor.billing.counts.insert(event_name.clone(), count_now)
+        actor.billing.confirmed += (actor.billing.prices.get_cloned_str(event_name) ?? 0) * allowed
+    }
     ChargeResult { charged_count: allowed, remaining_microusd: actor.billing.remaining }
+}
+
+pub struct PricingInfo {
+    pub configured: bool
+    pub multi_tenant: bool
+    pub max_total_microusd: u64
+    pub prices: Map<str, u64>
+}
+
+pub fn Actor.get_pricing_info(actor: Actor) -> PricingInfo {
+    PricingInfo { configured: actor.billing.configured && !actor.billing.stopped, multi_tenant: actor.billing.multi_tenant, max_total_microusd: actor.billing.maximum, prices: actor.billing.prices.clone() }
+}
+
+pub fn Actor.max_total_charge(actor: Actor) -> u64 { actor.billing.maximum }
+pub fn Actor.total_charged(actor: Actor) -> u64 { actor.billing.confirmed }
+pub fn Actor.get_charged_event_count(actor: Actor, event_name: str) -> u64 {
+    actor.billing.counts.get_cloned_str(event_name) ?? 0
+}
+
+pub fn Actor.chargeable_within_limit(actor: Actor, event_name: str) -> u64 fails { apify_client.ActorError } {
+    let .Some(price) = actor.billing.prices.get_cloned_str(event_name) else {
+        fail apify_client.ActorError { message: "Unknown charge event" }
+    }
+    actor.billing.remaining / price
+}
+
+pub fn Actor.is_event_charge_limit_reached(actor: Actor, event_name: str) -> bool fails { apify_client.ActorError } {
+    actor.chargeable_within_limit(event_name)? == 0
+}
+
+/// A read-only snapshot. An ambiguous charge reduces the remaining budget without increasing confirmed counts.
+pub struct ChargingManager {
+    pub pricing: PricingInfo
+    pub remaining_microusd: u64
+    pub confirmed_microusd: u64
+    pub counts: Map<str, u64>
+    pub chargeable: Map<str, u64>
+}
+
+pub fn Actor.get_charging_manager(actor: Actor) -> ChargingManager {
+    let chargeable: Map<str, u64> = Map.new()
+    for key in actor.billing.prices.keys_view() {
+        chargeable.insert(key.clone(), actor.chargeable_within_limit(key) ?? 0)
+    }
+    ChargingManager {
+        pricing: actor.get_pricing_info(), remaining_microusd: actor.remaining_microusd()
+        confirmed_microusd: actor.total_charged(), counts: actor.billing.counts.clone(), chargeable
+    }
+}
+
+priv const DEFAULT_DATASET_EVENT: str = "apify-default-dataset-item"
+
+pub fn Actor.compute_push_data_limit(actor: Actor, event_name: str, count: u64, is_default_dataset: bool = true) -> u64
+    fails { apify_client.ActorError }
+{
+    if actor.billing.stopped { fail apify_client.ActorError { message: "Charging already stopped" } }
+    let explicit = if event_name.is_empty() { 0u64 } else {
+        if actor.billing.multi_tenant || event_name.starts_with("apify-") {
+            fail apify_client.ActorError { message: "Cannot bill this event through a dataset push" }
+        }
+        let .Some(price) = actor.billing.prices.get_cloned_str(event_name) else {
+            fail apify_client.ActorError { message: "Unknown charge event" }
+        }
+        price
+    }
+    let synthetic = if is_default_dataset { actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT) ?? 0 } else { 0u64 }
+    if u64.MAX - explicit < synthetic { return 0 }
+    let combined = explicit + synthetic
+    if combined == 0 { return count }
+    std.num.min(count, actor.billing.remaining / combined)
+}
+
+/// The platform counts the synthetic event on write. Send only the explicit charge, after a successful write.
+pub fn Actor.push_data_with_charging(mut actor: Actor, items: [std.json.Value], event_name: str = "", key: str = "") -> ChargeResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    for item in items {
+        if !item.is_object() { fail apify_client.ActorError { message: "Expected dataset objects" } }
+    }
+    let limit = actor.compute_push_data_limit(event_name, items.len())?
+    if limit == 0 { return ChargeResult { charged_count: 0, remaining_microusd: actor.remaining_microusd() } }
+    if !event_name.is_empty() { let _ = charge_price(actor.billing, event_name, limit, key)? }
+    let prefix = [items[i].clone() for i in 0..limit]
+    let .Ok(batch) = try std.json.Value.parse(std.json.encode(prefix)) else {
+        fail apify_client.ActorError { message: "Cannot encode dataset items" }
+    }
+    let price = actor.billing.prices.get_cloned_str(DEFAULT_DATASET_EVENT) ?? 0
+    // A lost response can hide a committed write. Keep its reservation pending for reconciliation.
+    actor.billing.remaining -= price * limit
+    actor.apify_client()?.push_data(batch)?
+    if price > 0 {
+        let total = actor.get_charged_event_count(DEFAULT_DATASET_EVENT) + limit
+        actor.billing.counts.insert(DEFAULT_DATASET_EVENT.clone(), total)
+        actor.billing.confirmed += price * limit
+    }
+    if !event_name.is_empty() { return actor.charge(event_name, limit, key)? }
+    ChargeResult { charged_count: if price > 0 { limit } else { 0u64 }, remaining_microusd: actor.billing.remaining }
 }

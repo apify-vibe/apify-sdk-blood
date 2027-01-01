@@ -42,3 +42,20 @@ test "proxy settings use simulated run environment and escape user information" 
         assert (try ProxyConfiguration.apify([])) is .Err(_)
     }
 }
+
+test "Apify proxy input aliases validate geographic subdivisions and disabled mode" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "proxy.example")
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "8000")
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "example")
+        let actor = Actor.init()?
+        let input = std.json.Value.parse(r#"{"apifyProxyGroups":["A"],"apifyProxyCountry":"US","apifyProxySubdivision":"CA"}"#)?
+        let assert .Some(config) = actor.proxy_from_input(input)?
+        let info = config.new_proxy_info(.Some("session1"))?
+        assert info.subdivision_code == "CA" && info.username == "groups-A,session-session1,country-US_CA"
+        assert actor.proxy_from_input(std.json.Value.parse(r#"{"useApifyProxy":false}"#)?)? is .None
+        assert (try ProxyConfiguration.apify([], "", "CA")) is .Err(_)
+        assert (try ProxyConfiguration.apify([], "US", "ABCD")) is .Err(_)
+        assert (try ProxyConfiguration.apify([], "US", "C_")) is .Err(_)
+    }
+}

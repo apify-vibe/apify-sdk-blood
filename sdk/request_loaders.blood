@@ -1,0 +1,160 @@
+namespace apify_sdk
+
+/// Resolve direct entries first, then scan remote sources. The supplied HTTP client controls network access.
+pub struct ApifyRequestList {
+    pub requests: Vec<std.json.Value> = []
+    priv cursor: u64 = 0
+}
+
+priv fn request_url(item: std.json.Value, key: str) -> str fails { apify_client.ActorError } {
+    let url = (item.get(key) ?? .Null).as_str() ?? ""
+    if (try http.parse_url(url)) is .Err(_) { fail apify_client.ActorError { message: "Invalid request URL" } }
+    url
+}
+
+priv fn with_request_url(source: std.json.Value, url: str) -> std.json.Value {
+    let request = std.json.object()
+    request.push("url", .Str(url.clone()))
+    for key in ["method", "headers", "payload", "userData", "label"] {
+        if (try source.get(key)) is .Ok(value) { request.push(key, value) }
+    }
+    request.finish()
+}
+
+pub fn ApifyRequestList.open(sources: std.json.Value) -> ApifyRequestList
+    needs { http.Client } fails { apify_client.ActorError }
+{
+    let .List { items } = sources else { fail apify_client.ActorError { message: "Expected request list sources" } }
+    let list = ApifyRequestList {}
+    let remote: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if (try item.get("requestsFromUrl")) is .Ok(_) {
+            remote.push(item.clone())
+        } else {
+            let url = request_url(item, "url")?
+            list.requests.push(with_request_url(item, url))
+        }
+    }
+    if remote.is_empty() { return list }
+    let matcher = regex.Matcher.compile(r#"(?i)https?://[^\s,;"'<>]+"#, regex.CompileOptions {}) catch {
+        _ => fail apify_client.ActorError { message: "Invalid URL matcher" }
+    }
+    for source in remote {
+        let url = request_url(source, "requestsFromUrl")?
+        let .Ok(response) = try http.Client.execute(http.ClientRequest.get(url)) else {
+            fail apify_client.ActorError { message: "Could not load request source" }
+        }
+        if !response.is_ok() { fail apify_client.ActorError { message: "Request source returned HTTP ${response.status}" } }
+        let .Ok(text) = try response.text() else { fail apify_client.ActorError { message: "Invalid request list text" } }
+        let offset: u64 = 0
+        while offset < text.len() {
+            let .Some(span) = regex.find_at(matcher, text, offset) else { break }
+            let target = text[span.lo..span.hi].clone()
+            if (try http.parse_url(target)) is .Ok(_) { list.requests.push(with_request_url(source, target)) }
+            offset = span.hi
+        }
+    }
+    list
+}
+
+pub fn ApifyRequestList.fetch_next_request(mut list: ApifyRequestList) -> Option<std.json.Value> {
+    if list.cursor >= list.requests.len() { return .None }
+    let index = list.cursor
+    list.cursor += 1
+    .Some(list.requests[index].clone())
+}
+
+pub fn ApifyRequestList.position(list: ApifyRequestList) -> u64 { list.cursor }
+
+pub fn ApifyRequestList.resume(mut list: ApifyRequestList, position: u64) fails { apify_client.ActorError } {
+    if position > list.requests.len() { fail apify_client.ActorError { message: "Invalid request position" } }
+    list.cursor = position
+}
+
+priv struct UrlRule {
+    matcher: regex.Matcher
+    options: std.json.Value
+}
+
+pub struct RequestTransform {
+    priv rules: Vec<UrlRule> = []
+}
+
+priv fn pattern_source(pattern: str, pseudo: bool) -> str fails { apify_client.ActorError } {
+    let result = "(?i)^"
+    let brackets: u64 = 0
+    let stars: u64 = 0
+    for ch in pattern.chars() {
+        let part = std.text.from_scalar(ch)
+        if pseudo && part == "[" {
+            brackets += 1
+            if brackets == 1 { result.push("(?:"); continue }
+        }
+        if pseudo && part == "]" {
+            if brackets == 0 { fail apify_client.ActorError { message: "Unexpected pseudo-URL bracket" } }
+            brackets -= 1
+            if brackets == 0 { result.push(")"); continue }
+        }
+        if brackets > 0 { result.push(part); continue }
+        if !pseudo && part == "*" { stars += 1; continue }
+        if stars > 0 {
+            if stars > 1 && part == "/" { result.push("(?:.*/)?"); stars = 0; continue }
+            result.push(if stars == 1 { "[^/]*" } else { ".*" })
+            stars = 0
+        }
+        if !pseudo && part == "?" { result.push("[^/]"); continue }
+        if "\\.^$|?*+()[]{}".contains(part) { result.push("\\") }
+        result.push(part)
+    }
+    if brackets != 0 { fail apify_client.ActorError { message: "Unclosed pseudo-URL bracket" } }
+    if stars > 0 { result.push(if stars == 1 { "[^/]*" } else { ".*" }) }
+    result.push("$")
+    result
+}
+
+pub fn create_transform_request_function(filters: std.json.Value) -> RequestTransform fails { apify_client.ActorError } {
+    let transform = RequestTransform {}
+    for key in ["globs", "pseudoUrls"] {
+        let .Ok(entries) = try filters.get(key) else { continue }
+        let .List { items } = entries else { fail apify_client.ActorError { message: "Expected URL patterns" } }
+        let name = if key == "globs" { "glob" } else { "purl" }
+        for i in 0..items.len() {
+            let pattern = items[i].as_str() ?? ((items[i].get(name) ?? .Null).as_str() ?? "")
+            if pattern.trim().is_empty() { continue }
+            let source = pattern_source(pattern.trim(), key == "pseudoUrls")?
+            let .Ok(matcher) = try regex.Matcher.compile(source, regex.CompileOptions {}) else {
+                fail apify_client.ActorError { message: "Invalid URL pattern" }
+            }
+            transform.rules.push(UrlRule { matcher, options: items[i].clone() })
+        }
+    }
+    transform
+}
+
+pub fn RequestTransform.apply(transform: RequestTransform, request: std.json.Value) -> Option<std.json.Value>
+    fails { apify_client.ActorError }
+{
+    if transform.rules.is_empty() { return .Some(request.clone()) }
+    let url = request_url(request, "url")?
+    for rule in transform.rules {
+        if !regex.is_match(rule.matcher, url) { continue }
+        let merged = std.json.object()
+        if request is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if (try rule.options.get(key)) is .Ok(_) && is_request_option(key) { continue }
+                merged.push(key, values[i].clone())
+            }
+        }
+        for key in ["method", "payload", "headers", "userData", "label"] {
+            if (try rule.options.get(key)) is .Ok(value) { merged.push(key, value) }
+        }
+        return .Some(merged.finish())
+    }
+    .None
+}
+
+priv fn is_request_option(key: str) -> bool {
+    key == "method" || key == "payload" || key == "headers" || key == "userData" || key == "label"
+}

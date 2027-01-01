@@ -1,0 +1,43 @@
+namespace apify_sdk
+
+/// Platform web server port, including the legacy standby name. In batch mode it is absent.
+pub fn Actor.standby_port() -> Option<u16> needs { std.sys.Env } fails { apify_client.ActorError } {
+    let raw = std.os.env("ACTOR_WEB_SERVER_PORT") ?? (std.os.env("ACTOR_STANDBY_PORT") ?? "")
+    if raw.is_empty() { return .None }
+    let port = std.num.parse_u64(raw) ?? 0
+    if port == 0 || port > 65535 { fail apify_client.ActorError { message: "Invalid Actor web server port" } }
+    .Some(port.to_u16())
+}
+
+/// Handle the platform probe before invoking application routes, including when GET / isn't defined.
+pub layer Standby: http.App needs { http.App } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut builder)?
+    }
+    fn handle(mut request: http.Request) -> http.Response {
+        if request.method() == .Get && request.path() == b"/"
+            && (request.header("x-apify-container-server-readiness-probe") is .Some(_)
+                || request.header("x-apify-container-standby-readiness-probe") is .Some(_)) {
+            return http.Response.ok("ready")
+        }
+        http.App.handle(mut request)
+    }
+}
+
+/// Supply an http.App. Bind all interfaces in a container, loopback only for a local Actor.
+pub fn Actor.serve_standby(actor: Actor, stop: (u64) -> bool)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, http.App }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    let .Some(port) = Actor.standby_port()? else { fail apify_client.ActorError { message: "No Actor web server port" } }
+    let options = http.ServeOptions {
+        addr: if actor.is_at_home() && actor.loopback_port is .None { http.ANY_ADDR } else { http.LOOPBACK }
+        tick_ms: .Some(100)
+    }
+    provide { Standby } {
+        http.serve_with(port, options, |ms: u64| -> http.TickAction {
+            if stop(ms) { .Stop } else { .Continue }
+        }) catch { _ => fail apify_client.ActorError { message: "Actor web server failed" } }
+    }
+}

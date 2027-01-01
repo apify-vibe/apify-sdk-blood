@@ -1,0 +1,102 @@
+namespace apify_sdk
+
+priv const STATE_KEY: str = "APIFY_ACTOR_CHARGING_STATE"
+
+/// Refuse unrepresentable USD prices rather than round them down.
+priv fn usd_to_micros(value: std.json.Value) -> u64 fails { apify_client.ActorError } {
+    let bad = apify_client.ActorError { message: "Expected a nonnegative microdollar amount" }
+    if !value.is_number() { fail bad.clone() }
+    let parts = value.encode().split(".")
+    let whole = std.num.parse_u64(parts[0]) catch { _ => fail bad.clone() }
+    let fraction = if parts.len() == 1 { "" } else { parts[1].clone() }
+    if fraction.len() > 6 { fail bad.clone() }
+    while fraction.len() < 6 { fraction.push("0") }
+    let micro = std.num.parse_u64(fraction) catch { _ => fail bad.clone() }
+    if whole > (u64.MAX - micro) / 1_000_000 { fail bad.clone() }
+    whole * 1_000_000 + micro
+}
+
+priv fn restore_counts(mut budget: ChargeBudget, counts: std.json.Value) fails { apify_client.ActorError } {
+    let .Object { keys, values } = counts else { fail apify_client.ActorError { message: "Invalid charged event counts" } }
+    for i in 0..keys.len() {
+        let .Some(count) = values[i].as_u64() else { fail apify_client.ActorError { message: "Invalid event count" } }
+        let current = budget.counts.get_cloned_str(keys[i]) ?? 0
+        if current >= count { continue }
+        let .Some(price) = budget.prices.get_cloned_str(keys[i]) else {
+            fail apify_client.ActorError { message: "Missing price for an earlier charge" }
+        }
+        let delta = count - current
+        if delta > (u64.MAX - budget.confirmed) / price { fail apify_client.ActorError { message: "Charge total overflow" } }
+        budget.confirmed += delta * price
+        budget.remaining = budget.maximum - std.num.min(budget.maximum, budget.confirmed)
+        budget.counts.insert(keys[i].clone(), count)
+    }
+}
+
+/// Restore counts from the platform and a saved checkpoint, taking the higher count per event.
+pub fn Actor.restore_charging(mut actor: Actor, run: std.json.Value, saved: std.json.Value = .Null)
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if actor.billing.configured { fail apify_client.ActorError { message: "Charge budget already configured" } }
+    let standby = run.get("standby") ?? .Null
+    let deployment = (standby.get("deployment") ?? .Null).as_str() ?? ""
+    if deployment.starts_with("MULTI_TENANT") {
+        actor.billing = ChargeBudget { configured: true, multi_tenant: true }
+        return
+    }
+    let pricing = run.get("pricingInfo") ?? .Null
+    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT") { return }
+    let options = run.get("options") ?? .Null
+    let maximum = usd_to_micros(options.get("maxTotalChargeUsd") ?? .Null)?
+    let pricing_per_event = pricing.get("pricingPerEvent") ?? .Null
+    let events = pricing_per_event.get("actorChargeEvents") ?? .Null
+    let .Object { keys, values } = events else { fail apify_client.ActorError { message: "Missing run event prices" } }
+    let budget = ChargeBudget { configured: true, maximum, remaining: maximum, persistent: true }
+    for i in 0..keys.len() {
+        if keys[i].trim().is_empty() || budget.prices.contains_str(keys[i]) { fail apify_client.ActorError { message: "Invalid event name" } }
+        let amount = usd_to_micros(values[i].get("eventPriceUsd") ?? .Null)?
+        if amount == 0 { fail apify_client.ActorError { message: "Expected a positive event price" } }
+        budget.prices.insert(keys[i].clone(), amount)
+    }
+    if (try run.get("chargedEventCounts")) is .Ok(counts) { restore_counts(mut budget, counts)? }
+    if !saved.is_null() { restore_counts(mut budget, saved.get("chargedEventCounts") ?? .Null)? }
+    actor.billing = budget
+}
+
+pub fn Actor.load_charging(mut actor: Actor)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    let run = actor.get_current_run()?
+    let pricing = run.get("pricingInfo") ?? .Null
+    let standby = run.get("standby") ?? .Null
+    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT")
+        || ((standby.get("deployment") ?? .Null).as_str() ?? "").starts_with("MULTI_TENANT") {
+        return actor.restore_charging(run)?
+    }
+    actor.restore_charging(run, read_sdk_record(actor, STATE_KEY)?)?
+}
+
+pub fn Actor.flush_charging(actor: Actor)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if !actor.billing.persistent || actor.billing.stopped { return }
+    let counts = std.json.object()
+    for name in actor.billing.counts.keys_view() {
+        counts.push(name, std.json.Value.from_u64(actor.get_charged_event_count(name)))
+    }
+    let state = std.json.object()
+    state.push("chargedEventCounts", counts.finish())
+    actor.apify_client()?.set_record(STATE_KEY, state.finish())?
+}
+
+pub fn Actor.teardown_charging(mut actor: Actor)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    actor.flush_charging()?
+    actor.billing.stopped = true
+}
