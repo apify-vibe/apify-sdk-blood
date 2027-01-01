@@ -1,0 +1,189 @@
+namespace apify_sdk
+
+priv fn drop_child_response(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buffer = std.bytes.Bytes.new()
+    while buffer.len() < 8192 && std.sys.Net.recv(peer, mut buffer)? > 0 {
+        let request = buffer.to_str() ?? ""
+        if request.contains("\r\n\r\n") {
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")?
+            return request
+        }
+    }
+    ""
+}
+
+@timeout(ms: 15000)
+test "child polling survives rate limits, server failures and dropped connections after one POST" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { persist: false })?
+        scope {
+            let server = fork {
+                let post = serve_request(listener, "201 Created", r#"{"data":{"id":"paid","status":"RUNNING"}}"#)?
+                let busy = serve_request(listener, "429 Too Many Requests\r\nRetry-After: 1", "{}")?
+                let down = serve_request(listener, "500 Error", "{}")?
+                let lost = drop_child_response(listener)?
+                let done = serve_request(listener, "200 OK", r#"{"data":{"id":"paid","status":"SUCCEEDED"}}"#)?
+                [post, busy, down, lost, done]
+            }
+            let start = std.sys.Clock.now()
+            let result = try actor.call("job")
+            let requests = server.join()?
+            assert requests[0].starts_with("POST /v2/actors/job/runs ")
+            for i in 1..requests.len() { assert requests[i].starts_with("GET /v2/actor-runs/paid?waitForFinish=20 ") }
+            assert std.sys.Clock.now() - start >= 2_000_000_000
+            assert result?.get("status")?.as_str() == .Some("SUCCEEDED")
+            assert actor.child_runs().len() == 1 && actor.child_runs()[0].run_id == "paid"
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "child polling fails closed after bounded retries and retains the ID after terminal errors" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { persist: false })?
+        let count = 0u64
+        for code in ["503 Unavailable", "403 Forbidden", "429 Too Many Requests\r\nRetry-After: 90"] {
+            scope {
+                let server = fork {
+                    let post = serve_request(listener, "201 Created", r#"{"data":{"id":"paid","status":"RUNNING"}}"#)?
+                    let attempts: u64 = if code.starts_with("503") { 5 } else { 1 }
+                    for _ in 0..attempts {
+                        let get = serve_request(listener, code, "response-is-private")?
+                        assert get.starts_with("GET /v2/actor-runs/paid?")
+                    }
+                    post
+                }
+                let result = try actor.call_task("job")
+                assert server.join()?.starts_with("POST /v2/actor-tasks/job/runs ")
+                assert result is .Err(err) && err.message.contains("child_runs()") && !err.message.contains("private")
+                count += 1
+                assert actor.child_runs().len() == count && actor.child_runs()[count - 1].run_id == "paid"
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "child polling respects the wait window during backoff" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { persist: false })?
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "201 Created", r#"{"data":{"id":"paid","status":"READY"}}"#)?
+                serve_request(listener, "429 Too Many Requests\r\nRetry-After: 5", "{}")?
+            }
+            let result = try actor.call("job", .Null, ChildOptions { wait_secs: .Some(1) })
+            assert server.join()?.starts_with("GET /v2/actor-runs/paid?waitForFinish=1 ")
+            assert result?.get("status")?.as_str() == .Some("READY")
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "child polling confirms a named run on the next replica without replacing it" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.children_loaded = true
+        let options = ChildOptions { run_name: .Some("keep"), replace_deleted: true, abort_with_parent: .Some(true) }
+        let running = r#"{"data":{"id":"paid","status":"RUNNING"}}"#
+        scope {
+            let first = fork {
+                let post = serve_request(listener, "201 Created", running)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                post
+            }
+            let created = try actor.start("job", .Null, options)
+            assert first.join()?.starts_with("POST /v2/actors/job/runs ")
+            assert created?.get("id")?.as_str() == .Some("paid")
+            let replica = fork {
+                let missing = serve_request(listener, "404 Not Found", "{}")?
+                let found = serve_request(listener, "200 OK", running)?
+                let save = serve_request(listener, "200 OK", "{}")?
+                [missing, found, save]
+            }
+            let result = try actor.start("job", .Null, options)
+            let calls = replica.join()?
+            assert calls[0].starts_with("GET /v2/actor-runs/paid ") && calls[1] == calls[0]
+            assert calls[2].starts_with("PUT ") && calls[2].contains("paid")
+            assert result?.get("id")?.as_str() == .Some("paid")
+            assert actor.child_runs().len() == 1 && actor.child_runs()[0].abort_with_parent
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "child polling releases a slot only after repeated missing reads" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { max_concurrent: 1 })?
+        actor.children_loaded = true
+        actor.children.push(ChildRun { run_id: "first", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "404 Not Found", "{}")?
+                let found = serve_request(listener, "200 OK", r#"{"data":{"id":"first","status":"RUNNING"}}"#)?
+                for _ in 0..5 {
+                    let read = serve_request(listener, "404 Not Found", "{}")?
+                    assert read.starts_with("GET /v2/actor-runs/first?")
+                }
+                let start = serve_request(listener, "201 Created", r#"{"data":{"id":"new","status":"RUNNING"}}"#)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                [found, start]
+            }
+            let before = std.sys.Clock.now()
+            let result = try actor.start_task("job")
+            let calls = server.join()?
+            assert std.sys.Clock.now() - before >= 3_000_000_000
+            assert calls[0].starts_with("GET /v2/actor-runs/first?") && calls[1].starts_with("POST /v2/actor-tasks/job/runs ")
+            assert result?.get("id")?.as_str() == .Some("new")
+            assert actor.child_runs().len() == 2 && actor.child_runs()[0].status == "DELETED"
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "child polling never repeats ambiguous starts and omits the response from errors" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { persist: false })?
+        actor.set_read_retries(5)?
+        scope {
+            for code in ["lost", "201 Created", "503 Unavailable", "400 Bad Request"] {
+                let server = fork {
+                    if code == "lost" { drop_child_response(listener)? }
+                    else { serve_request(listener, code, "response-is-private")? }
+                }
+                let result = try actor.call("job")
+                assert server.join()?.starts_with("POST /v2/actors/job/runs ")
+                let assert .Err(err) = result
+                if code.starts_with("400") { assert err.message.contains("rejected") }
+                else { assert err.message.contains("outcome unknown") }
+                assert !err.message.contains("private")
+                assert actor.child_runs().is_empty()
+            }
+        }
+    }
+}

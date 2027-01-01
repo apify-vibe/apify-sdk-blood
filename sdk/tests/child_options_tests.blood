@@ -108,11 +108,19 @@ test "deleted runs require explicit replacement and named reuse can unlink an ex
             assert missing.join()?.starts_with("GET /v2/actor-runs/first ")
             assert refused is .Err(_) && actor.child_runs()[0].run_id == "first"
             options.replace_deleted = true
-            let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            actor.set_read_retries(1)?
+            let down = fork {
+                let _ = serve_request(listener, "404 Not Found", "{}")?
+                serve_request(listener, "503 Unavailable", "{}")?
+            }
             let failed = try actor.start("job", .Null, options)
             let _ = down.join()?
             assert failed is .Err(_) && actor.child_runs()[0].run_id == "first"
             let server = fork {
+                for _ in 0..4 {
+                    let check = serve_request(listener, "404 Not Found", "{}")?
+                    assert check.starts_with("GET /v2/actor-runs/first ")
+                }
                 let read = serve_request(listener, "404 Not Found", "{}")?
                 let start = serve_request(listener, "201 Created", running)?
                 let save = serve_request(listener, "200 OK", "{}")?
