@@ -1,0 +1,65 @@
+namespace apify_sdk
+
+priv fn ambiguous_start() -> apify_client.ActorError {
+    storage_error("Child start outcome unknown. A paid run may exist. Check platform runs before retrying.")
+}
+
+/// A replica can return 404 just after the POST. Only repeated misses over
+/// three seconds permit replacing a named run or releasing a concurrency slot.
+priv fn read_recorded_child(actor: Actor, path: str, confirm_missing: bool) -> http.ClientResponse
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let response = sdk_request(actor, .Get, path)?
+    if !confirm_missing { return response }
+    for delay in [200i64, 400i64, 800i64, 1600i64] {
+        if response.status != 404 { break }
+        std.time.sleep(std.time.millis(child_retry_delay(response, delay)?))
+        // An intervening error must end the consecutive 404 sequence, even with general retries enabled.
+        response = sdk_request_once(actor, .Get, path)?
+    }
+    response
+}
+
+/// Respect Retry-After without blocking the application on a long or unfamiliar delay.
+priv fn child_retry_delay(response: http.ClientResponse, delay_ms: i64) -> i64 fails { apify_client.ActorError } {
+    let .Some(text) = response.headers.get("Retry-After") else { return delay_ms }
+    let seconds = std.num.parse_u64(text.trim()) ?? u64.MAX
+    if seconds > 8 { fail storage_error("Child read deferred by server. Check child_runs() before retrying.") }
+    std.num.max(delay_ms, seconds.to_i64() * 1000)
+}
+
+/// Retry just this GET, never the paid POST. The existing registry entry
+/// survives a terminal read failure or exhaustion of the retry budget.
+priv fn poll_child(actor: Actor, id: str, start: u64, limit_secs: u64) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let retries = std.num.max(4u64, actor.read_retries)
+    let attempts = 0u64
+    let delay = 200i64
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
+        if elapsed >= limit_secs { return .None }
+        // Leave ten seconds for network overhead before the HTTP header timeout.
+        let duration = std.num.min(20u64, limit_secs - elapsed)
+        let path = "actor-runs/$id?waitForFinish=$duration"
+        let pause = delay
+        if (try sdk_request_once(actor, .Get, path)) is .Ok(response) {
+            let code = response.status
+            if code != 404 && code != 408 && code != 429 && code < 500 {
+                if !response.is_ok() {
+                    fail storage_error("Child poll returned HTTP $code. Check child_runs() before retrying.")
+                }
+                return .Some(run_response(response)?)
+            }
+            pause = child_retry_delay(response, delay)?
+        }
+        if attempts >= retries { fail storage_error("Child poll failed. Check child_runs() before retrying.") }
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+        if limit_secs <= u64.MAX / 1000 && elapsed_ms + pause.to_u64() >= limit_secs * 1000 { return .None }
+        std.time.sleep(std.time.millis(pause))
+        attempts += 1
+        delay *= 2
+    }
+}

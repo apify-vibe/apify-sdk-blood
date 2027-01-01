@@ -17,7 +17,7 @@ pub struct ChildOptions {
     pub run_name: Option<str> = .None
     /// None keeps a reused child's recorded setting. Some(false) explicitly unlinks it.
     pub abort_with_parent: Option<bool> = .None
-    /// Allow a new paid run only when the named run's GET returned HTTP 404.
+    /// Allow a new paid run only after repeated 404s over at least three seconds.
     pub replace_deleted: bool = false
     /// Supply bytes and content type here instead of the JSON input argument.
     pub raw_input: Option<StorageRecord> = .None
@@ -204,8 +204,10 @@ priv fn await_child_slot(mut actor: Actor)
         for i in 0..actor.children.len() {
             if !active_child(actor.children[i].status) { continue }
             let id = actor.children[i].run_id.clone()
-            let current = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=$wait")?
-            actor.children[i].status = child_status(current, id)?
+            let response = read_recorded_child(actor, "actor-runs/$id?waitForFinish=$wait", true)?
+            actor.children[i].status = if response.status == 404 { "DELETED" } else {
+                child_status(run_response(response)?, id)?
+            }
             actor.tick()?
             if !active_child(actor.children[i].status) {
                 count -= 1
@@ -312,7 +314,7 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
             fail storage_error("Named child parameters changed")
         }
         let id = actor.children[i].run_id.clone()
-        let response = sdk_request(actor, .Get, "actor-runs/$id")?
+        let response = read_recorded_child(actor, "actor-runs/$id", options.replace_deleted)?
         linked = options.abort_with_parent ?? actor.children[i].abort_with_parent
         if response.status == 404 && options.replace_deleted {
             // Keep the registry slot until a replacement has started, but release its concurrency slot.
@@ -327,9 +329,15 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         await_child_slot(mut actor)?
         inherit_timeout(mut path, options.query)?
         let body: Option<std.json.Value> = if input.is_null() { .None } else { .Some(input.clone()) }
-        run = run_response(sdk_request(actor, .Post, path, body, options.raw_input)?)?
-        let id = apify_client.storage_segment((run.get("id") ?? .Null).as_str() ?? "")?
-        let status = child_status(run, id)?
+        let response = sdk_request(actor, .Post, path, body, options.raw_input) catch {
+            _ => fail ambiguous_start()
+        }
+        if response.status >= 400 && response.status < 500 && response.status != 408 {
+            fail storage_error("Child start rejected with HTTP ${response.status}")
+        }
+        run = run_response(response) catch { _ => fail ambiguous_start() }
+        let id = apify_client.storage_segment((run.get("id") ?? .Null).as_str() ?? "") catch { _ => fail ambiguous_start() }
+        let status = child_status(run, id) catch { _ => fail ambiguous_start() }
         let child = ChildRun { run_id: id, status, run_name: name, implicit,
             abort_with_parent: linked, checksum: .Some(checksum.clone()) }
         if existing is .Some(i) { actor.children[i] = child } else { actor.children.push(child) }
@@ -341,12 +349,8 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
     let id = actor.children[index].run_id.clone()
     let start = std.sys.Clock.now()
     while active_child(actor.children[index].status) {
-        let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
-        let limit = options.wait_secs ?? u64.MAX
-        if elapsed >= limit { break }
-        // Leave ten seconds for network overhead before the HTTP header timeout.
-        let duration = std.num.min(20u64, limit - elapsed)
-        run = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=$duration")?
+        let .Some(current) = poll_child(actor, id, start, options.wait_secs ?? u64.MAX)? else { break }
+        run = current
         actor.children[index].status = child_status(run, id)?
         actor.tick()?
     }
