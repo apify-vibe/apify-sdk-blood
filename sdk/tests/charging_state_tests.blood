@@ -231,7 +231,7 @@ test "Multi-tenant load_charging selects effective pricingInfos, bills flat and 
         let port = std.sys.Net.local_port(listener)?
 
         let run_mt = r#"{"data":{"actId":"act-mt","standby":{"deployment":"MULTI_TENANT_STANDBY"}}}"#
-        let actor_ppe = r#"{"data":{"pricingInfos":[{"startedAt":"2020-01-01T00:00:00.000Z","pricingModel":"FREE"},{"startedAt":"2025-06-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":1.5e-5},"tier":{}}}},{"startedAt":"2023-01-01T00:00:00.000Z","pricingModel":"FLAT_PRICE_PER_MONTH"},{"startedAt":"2099-01-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"future":{"eventPriceUsd":0.5}}}}]}}"#
+        let actor_ppe = r#"{"data":{"pricingInfos":[{"startedAt":"2020-01-01T00:00:00.000Z","pricingModel":"FREE"},{"startedAt":"2025-06-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"page":{"eventPriceUsd":1.5e-5},"token":{"eventPriceUsd":1.5e-7},"apify-default-dataset-item":{"eventPriceUsd":0.001},"tier":{}}}},{"startedAt":"2023-01-01T00:00:00.000Z","pricingModel":"FLAT_PRICE_PER_MONTH"},{"startedAt":"2099-01-01T00:00:00.000Z","pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"future":{"eventPriceUsd":0.5}}}}]}}"#
         let server = Actor.loopback(port)
         scope {
             let init_reqs = fork {
@@ -246,7 +246,9 @@ test "Multi-tenant load_charging selects effective pricingInfos, bills flat and 
             assert seen[1].starts_with("GET /v2/actors/act-mt HTTP")
             let info = server.get_pricing_info()
             assert info.configured && info.multi_tenant && info.max_total_microusd == u64.MAX
-            assert info.prices.get_cloned_str("page") == .Some(15) && info.prices.len() == 1
+            assert info.prices.get_cloned_str("page") == .Some(15)
+            assert info.prices.get_cloned_str(DEFAULT_DATASET_EVENT) == .Some(1000)
+            assert !info.prices.contains_str("token") && info.prices.len() == 2
             // Unknown and future-only events skip /charge without failing or reserving.
             let skipped = server.charge("unknown", 1, "u1", .Some("req1"))?
             assert skipped.charged_count == 0 && !skipped.event_charge_limit_reached
@@ -255,20 +257,32 @@ test "Multi-tenant load_charging selects effective pricingInfos, bills flat and 
             assert (try server.charge("unknown", 1, "u2")) is .Err(_)
             assert (try server.charge("apify-default-dataset-item", 1, "u3", .Some("req1"))) is .Err(_)
 
+            let row = std.json.Value.parse(r#"{"ok":true}"#)?
             let bills = fork {
                 let b1 = serve_request(listener, "201 Created", "{}")?
                 let b2 = serve_request(listener, "201 Created", "{}")?
-                [b1, b2]
+                let b3 = serve_request(listener, "201 Created", "{}")?
+                let b4 = serve_request(listener, "201 Created", "{}")?
+                [b1, b2, b3, b4]
             }
             let flat_res = try server.charge("page", 2, "k1", .Some("req1"))
             let tier_res = try server.charge("tier", 3, "k2", .Some("req2"))
+            let submicro_res = try server.charge("token", 10, "k3", .Some("req3"))
+            // Dataset writes in a multi-tenant run charge nothing even when default dataset item is listed.
+            let push_res = try server.push_data_with_charging([row.clone(), row.clone()])
             let requests = bills.join()?
             let flat_done = flat_res?
             let tier_done = tier_res?
+            let submicro_done = submicro_res?
+            let push_done = push_res?
             assert flat_done.charged_count == 2 && !flat_done.event_charge_limit_reached
             assert tier_done.charged_count == 3 && !tier_done.event_charge_limit_reached
+            assert submicro_done.charged_count == 10 && !submicro_done.event_charge_limit_reached
+            assert push_done.charged_count == 0 && !push_done.event_charge_limit_reached
             assert requests[0].contains("\"eventName\":\"page\"") && requests[0].contains("\"requestId\":\"req1\"")
             assert requests[1].contains("\"eventName\":\"tier\"") && requests[1].contains("\"requestId\":\"req2\"")
+            assert requests[2].contains("\"eventName\":\"token\"") && requests[2].contains("\"requestId\":\"req3\"")
+            assert requests[3].starts_with("POST /v2/datasets/ds/items HTTP")
             assert server.total_charged() == 0
             // Multi-tenant does not persist per-run counts to KVS.
             server.flush_charging()?

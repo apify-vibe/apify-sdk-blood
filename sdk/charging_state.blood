@@ -117,8 +117,18 @@ priv fn parse_ppe_events(pricing: std.json.Value, mut budget: ChargeBudget) fail
             if !budget.tiered.insert(keys[i].clone()) { fail apify_client.ActorError { message: "Repeated event name" } }
             continue
         }
-        let amount = usd_to_micros(flat)?
-        budget.prices.insert(keys[i].clone(), amount)
+        match try usd_to_micros(flat) {
+            .Ok(amount) => budget.prices.insert(keys[i].clone(), amount)
+            .Err(error) => {
+                // Multi-tenant pricing is enforced per caller by the platform, so keep valid
+                // sub-microdollar flat prices (such as per-token rates) chargeable with request_id.
+                if budget.multi_tenant && (try usd_to_micros(flat, true)) is .Ok(_) {
+                    if !budget.tiered.insert(keys[i].clone()) { fail apify_client.ActorError { message: "Repeated event name" } }
+                } else {
+                    fail error
+                }
+            }
+        }
     }
 }
 
