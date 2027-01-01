@@ -1,0 +1,155 @@
+namespace apify_sdk
+
+/// Iterate a window across API pages. A server may return a smaller page than requested.
+priv fn walk_dataset(
+    dataset: Dataset, actor: Actor, offset: u64, limit: u64, visit: (std.json.Value, u64) -> (),
+)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let seen: u64 = 0
+    while seen < limit {
+        let size = std.num.min(limit - seen, 1000)
+        if seen > u64.MAX - offset { fail storage_error("Dataset offset overflow") }
+        let rows = dataset.get_data(actor, offset + seen, size)?
+        if rows.is_empty() { break }
+        if rows.len() > size { fail storage_error("Invalid dataset page size") }
+        for row in rows {
+            visit(row, seen)
+            seen += 1
+        }
+        if !actor.is_at_home() && rows.len() < size { break }
+    }
+}
+
+/// Collect the requested range in storage order. Use iterate_items for streaming.
+pub fn Dataset.values(dataset: Dataset, actor: Actor, offset: u64 = 0, limit: u64 = u64.MAX) -> Vec<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let rows: Vec<std.json.Value> = []
+    walk_dataset(dataset, actor, offset, limit) { row, _ => rows.push(row.clone()) }?
+    rows
+}
+
+/// Entry indexes start at the requested offset.
+pub fn Dataset.entries(dataset: Dataset, actor: Actor, offset: u64 = 0, limit: u64 = u64.MAX) -> Vec<(u64, std.json.Value)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let entries: Vec<(u64, std.json.Value)> = []
+    walk_dataset(dataset, actor, offset, limit) { row, i => entries.push((offset + i, row.clone())) }?
+    entries
+}
+
+/// Map and reduce callback indexes start at zero within the selected window.
+pub fn Dataset.map(
+    dataset: Dataset, actor: Actor, transform: (std.json.Value, u64) -> std.json.Value,
+    offset: u64 = 0, limit: u64 = u64.MAX,
+) -> Vec<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let results: Vec<std.json.Value> = []
+    walk_dataset(dataset, actor, offset, limit) { row, i => results.push(transform(row, i).clone()) }?
+    results
+}
+
+/// Without a seed, the first row is the accumulator and an empty selection returns None.
+pub fn Dataset.reduce(
+    dataset: Dataset, actor: Actor, combine: (std.json.Value, std.json.Value, u64) -> std.json.Value,
+    initial: Option<std.json.Value> = .None, offset: u64 = 0, limit: u64 = u64.MAX,
+) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let memo = initial.clone()
+    walk_dataset(dataset, actor, offset, limit) { row, i =>
+        memo = if memo is .Some(previous) { .Some(combine(previous, row, i)) } else { .Some(row.clone()) }
+    }?
+    memo
+}
+
+/// Collect rows in memory for export. The limit applies across all pages.
+pub fn Dataset.export(dataset: Dataset, actor: Actor, offset: u64 = 0, limit: u64 = u64.MAX) -> Vec<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    dataset.values(actor, offset, limit)?
+}
+
+pub fn Dataset.export_to_json(dataset: Dataset, actor: Actor, store: KeyValueStore, key: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    dataset.export_to(actor, store, key)?
+}
+
+priv fn csv_field(mut output: str, text: str) {
+    if text.contains(",") || text.contains("\n") || text.contains("\r") || text.contains("\"") {
+        output.push("\"")
+        output.push(text.replace("\"", "\"\""))
+        output.push("\"")
+    } else { output.push(text) }
+}
+
+priv fn csv_cell(value: std.json.Value) -> str {
+    match value {
+        .Null | .Bool(false) => ""
+        .Bool(true) => "1"
+        .Str(text) => text.clone()
+        _ => std.json.encode(value)
+    }
+}
+
+/// Use first-row columns by default, or all keys in order of first appearance.
+pub fn Dataset.export_to_csv(dataset: Dataset, actor: Actor, store: KeyValueStore, key: str, collect_all_keys: bool = false)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let rows = dataset.export(actor)?
+    let columns: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        let .Object { keys, .. } = row else { fail storage_error("Expected a dataset object") }
+        for i in 0..keys.len() {
+            if seen.insert(keys[i].clone()) { columns.push(keys[i].clone()) }
+        }
+        if !collect_all_keys { break }
+    }
+    let text = ""
+    if !rows.is_empty() {
+        for i in 0..columns.len() {
+            if i != 0 { text.push(",") }
+            csv_field(mut text, columns[i])
+        }
+        text.push("\n")
+    }
+    for row in rows {
+        for i in 0..columns.len() {
+            if i != 0 { text.push(",") }
+            csv_field(mut text, csv_cell(row.get(columns[i]) ?? .Null))
+        }
+        text.push("\n")
+    }
+    store.set_record(actor, key, StorageRecord { data: std.bytes.of_str(text), content_type: "text/csv" })?
+}
+
+/// The platform backends cannot empty a dataset without deleting it. Only purge local rows.
+pub fn Dataset.purge(dataset: Dataset, actor: Actor)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if actor.is_at_home() { fail storage_error("Cannot purge a platform dataset") }
+    let id = apify_client.storage_segment(dataset.id)?
+    let path = std.path.join(actor.directory, "datasets/$id/__metadata__.json")
+    let rows = local_rows(actor, id)?
+    let exists = std.sys.Fs.exists(path)?
+    if !exists && rows.is_empty() { return }
+    let metadata = open_dataset(path)?
+    for row in rows { std.sys.Fs.remove(row.1)? }
+    metadata.item_count = 0
+    std.sys.Fs.write_atomic(path, std.json.encode_pretty(metadata))?
+}
