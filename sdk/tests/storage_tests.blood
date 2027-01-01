@@ -152,7 +152,8 @@ test "platform queue locks, updates, releases and marks handled with one client 
                 let reread = serve_request(listener, "200 OK", full)?
                 let done = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
                 let info = serve_request(listener, "200 OK", r#"{"data":{"pendingRequestCount":0}}"#)?
-                [add, lock, put, unlock, again, done, info, get, reread]
+                let head = serve_request(listener, "200 OK", r#"{"data":{"items":[]}}"#)?
+                [add, lock, put, unlock, again, done, info, get, reread, head]
             }
             let outcome: Option<()> = try platform_queue(actor, mut queue)
             let calls = server.join()?
@@ -167,6 +168,7 @@ test "platform queue locks, updates, releases and marks handled with one client 
             assert calls[3].starts_with("DELETE /v2/request-queues/rq/requests/r1/lock?")
             assert calls[5].starts_with("PUT /v2/request-queues/rq/requests/r1?")
             assert calls[5].contains("handledAt") && !calls[5].contains("lockExpiresAt")
+            assert calls[9].starts_with("GET /v2/request-queues/rq/head?limit=1&clientKey=${queue.client_key} ")
             for i in 0..6 { assert calls[i].contains("clientKey=${queue.client_key}") }
         }
     }
