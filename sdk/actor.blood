@@ -30,6 +30,16 @@ pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorErr
     let key = std.os.env("ACTOR_INPUT_KEY") ?? (std.os.env("APIFY_INPUT_KEY") ?? "INPUT")
     let directory = std.os.env("APIFY_LOCAL_STORAGE_DIR") ?? "storage"
     let actor = init_actor(home, directory, key)?
+    let simulate = std.os.env("ACTOR_TEST_PAY_PER_EVENT") ?? "false"
+    if simulate == "true" || simulate == "1" {
+        if actor.is_at_home() { fail apify_client.ActorError { message: "Test charging requires local storage" } }
+        let cap = std.os.env("ACTOR_MAX_TOTAL_CHARGE_USD") ?? ""
+        let maximum = if cap.is_empty() { u64.MAX } else {
+            let .Ok(amount) = try std.json.Value.parse(cap) else { fail storage_error("Invalid local test budget") }
+            usd_to_micros(amount)?
+        }
+        actor.billing = ChargeBudget { configured: true, test_mode: true, maximum, remaining: maximum }
+    }
     let memoize = std.os.env("APIFY_AUTO_MEMOIZE_CHILD_RUNS") ?? "false"
     actor.auto_memoize = memoize == "1" || memoize == "true"
     if (try std.os.env("APIFY_PERSIST_STATE_INTERVAL_MILLIS")) is .Ok(raw) {

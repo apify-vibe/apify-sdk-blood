@@ -3,6 +3,9 @@ namespace apify_sdk
 priv struct ChargeBudget {
     configured: bool = false
     multi_tenant: bool = false
+    non_metered: bool = false
+    test_mode: bool = false
+    tiered: Set<str> = Set.new()
     persistent: bool = false
     stopped: bool = false
     remaining: u64 = 0
@@ -13,10 +16,18 @@ priv struct ChargeBudget {
     reserved: Map<str, bool> = Map.new()
 }
 
-@derive(Copy, Eq, Show)
 pub struct ChargeResult {
     pub charged_count: u64
     pub remaining_microusd: u64
+    pub event_charge_limit_reached: bool
+    pub chargeable_within_limit: Map<str, u64>
+}
+
+priv fn charge_result(actor: Actor, event: str, count: u64) -> ChargeResult {
+    let limits = actor.get_charging_manager().chargeable
+    let blocked = limits.get_cloned_str(event) == .Some(0)
+    ChargeResult { charged_count: count, remaining_microusd: actor.remaining_microusd(),
+        event_charge_limit_reached: blocked, chargeable_within_limit: limits }
 }
 
 /// Set once, in millionths of a US dollar. Use the remaining run budget
@@ -50,6 +61,7 @@ priv fn charge_price(budget: ChargeBudget, event_name: str, count: u64, key: str
         fail apify_client.ActorError { message: "Expected a positive count and an idempotency key" }
     }
     if budget.reserved.contains_str(key) { fail apify_client.ActorError { message: "Charge key already reserved" } }
+    if budget.tiered.contains(event_name) { fail apify_client.ActorError { message: "Tiered event has no flat price" } }
     let .Some(price) = budget.prices.get_cloned_str(event_name) else {
         fail apify_client.ActorError { message: "Unknown charge event" }
     }
@@ -61,7 +73,10 @@ priv fn reserve_charge(mut budget: ChargeBudget, event_name: str, count: u64, ke
 {
     let price = charge_price(budget, event_name, count, key)?
     // Dividing first guarantees the product fits even when count is u64.MAX.
-    let allowed = std.num.min(count, budget.remaining / price)
+    let allowed = if price == 0 { count } else { std.num.min(count, budget.remaining / price) }
+    if allowed > u64.MAX - (budget.counts.get_cloned_str(event_name) ?? 0) {
+        fail apify_client.ActorError { message: "Event count overflow" }
+    }
     if allowed > 0 {
         budget.reserved.insert(key.clone(), true)
         budget.remaining -= allowed * price
@@ -76,27 +91,35 @@ pub fn Actor.charge(
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
-    ensure_run(actor)?
+    ensure_open(actor)?
+    if actor.billing.non_metered || (!actor.is_at_home() && !actor.billing.test_mode) {
+        return charge_result(actor, event_name, 0)
+    }
+    if actor.billing.test_mode {
+        if event_name.trim().is_empty() { fail apify_client.ActorError { message: "Empty event name" } }
+        if !actor.billing.prices.contains_str(event_name) { actor.billing.prices.insert(event_name.clone(), 1_000_000) }
+    } else { ensure_run(actor)? }
     if actor.billing.multi_tenant && request_id is .None { fail apify_client.ActorError { message: "Missing server request ID" } }
     if request_id is .Some(id) && id.trim().is_empty() { fail apify_client.ActorError { message: "Missing request ID" } }
-    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
     if actor.billing.multi_tenant {
         if event_name.trim().is_empty() || event_name.starts_with("apify-") || actor.billing.stopped
             || count == 0 || idempotency_key.trim().is_empty() || actor.billing.reserved.contains_str(idempotency_key) {
             fail apify_client.ActorError { message: "Invalid server charge" }
         }
         actor.billing.reserved.insert(idempotency_key.clone(), true)
-        client.charge(actor.run_id, event_name, count, idempotency_key, request_id)?
-        return ChargeResult { charged_count: count, remaining_microusd: 0 }
+        actor.apify_client()?.charge(actor.run_id, event_name, count, idempotency_key, request_id)?
+        return charge_result(actor, event_name, count)
     }
     let allowed = reserve_charge(mut actor.billing, event_name, count, idempotency_key)?
     if allowed > 0 {
-        client.charge(actor.run_id, event_name, allowed, idempotency_key, request_id)?
+        if !actor.billing.test_mode {
+            actor.apify_client()?.charge(actor.run_id, event_name, allowed, idempotency_key, request_id)?
+        }
         let count_now = actor.get_charged_event_count(event_name) + allowed
         actor.billing.counts.insert(event_name.clone(), count_now)
         actor.billing.confirmed += (actor.billing.prices.get_cloned_str(event_name) ?? 0) * allowed
     }
-    ChargeResult { charged_count: allowed, remaining_microusd: actor.billing.remaining }
+    charge_result(actor, event_name, allowed)
 }
 
 pub struct PricingInfo {
@@ -120,6 +143,7 @@ pub fn Actor.chargeable_within_limit(actor: Actor, event_name: str) -> u64 fails
     let .Some(price) = actor.billing.prices.get_cloned_str(event_name) else {
         fail apify_client.ActorError { message: "Unknown charge event" }
     }
+    if price == 0 { return u64.MAX }
     actor.billing.remaining / price
 }
 
@@ -171,17 +195,29 @@ pub fn Actor.compute_push_data_limit(actor: Actor, event_name: str, count: u64, 
 
 /// The platform counts the synthetic event on write. Send only the explicit charge, after a successful write.
 pub fn Actor.push_data_with_charging(mut actor: Actor, items: [std.json.Value], event_name: str = "", key: str = "") -> ChargeResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
-    ensure_run(actor)?
+    ensure_open(actor)?
     for item in items {
         if !item.is_object() { fail apify_client.ActorError { message: "Expected dataset objects" } }
     }
+    if actor.billing.non_metered || (!actor.is_at_home() && !actor.billing.test_mode) {
+        for item in items { actor.push_data(item)? }
+        return charge_result(actor, event_name, 0)
+    }
+    if actor.billing.test_mode && !event_name.is_empty() && !actor.billing.prices.contains_str(event_name) {
+        actor.billing.prices.insert(event_name.clone(), 1_000_000)
+    }
     let limit = actor.compute_push_data_limit(event_name, items.len())?
-    if limit == 0 { return ChargeResult { charged_count: 0, remaining_microusd: actor.remaining_microusd() } }
+    if limit == 0 { return charge_result(actor, event_name, 0) }
     if !event_name.is_empty() { let _ = charge_price(actor.billing, event_name, limit, key)? }
     let prefix = [items[i].clone() for i in 0..limit]
+    if actor.billing.test_mode {
+        for item in prefix { actor.push_data(item)? }
+        if event_name.is_empty() { return charge_result(actor, event_name, 0) }
+        return actor.charge(event_name, limit, key)?
+    }
     let .Ok(batch) = try std.json.Value.parse(std.json.encode(prefix)) else {
         fail apify_client.ActorError { message: "Cannot encode dataset items" }
     }
@@ -195,5 +231,5 @@ pub fn Actor.push_data_with_charging(mut actor: Actor, items: [std.json.Value], 
         actor.billing.confirmed += price * limit
     }
     if !event_name.is_empty() { return actor.charge(event_name, limit, key)? }
-    ChargeResult { charged_count: if price > 0 { limit } else { 0u64 }, remaining_microusd: actor.billing.remaining }
+    charge_result(actor, DEFAULT_DATASET_EVENT, if price > 0 { limit } else { 0u64 })
 }

@@ -2,7 +2,7 @@ namespace apify_sdk
 
 @timeout(ms: 10000)
 test "Restored prices and maximum counts cap charged pushes before writing and flush after confirmation" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -50,7 +50,7 @@ test "Restored prices and maximum counts cap charged pushes before writing and f
 
 @timeout(ms: 10000)
 test "Failed dataset writes never trigger an explicit charge and server Actors charge by request only" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -75,5 +75,42 @@ test "Failed dataset writes never trigger an explicit charge and server Actors c
             assert request.contains("request1") && result?.charged_count == 1
             assert server.total_charged() == 0
         }
+    }
+}
+
+test "Restoration supports uncapped, free, tiered and retired events without treating a zero cap as unlimited" {
+    let actor = Actor.loopback(1)
+    let run = std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"free":{"eventPriceUsd":0},"tier":{},"paid":{"eventPriceUsd":0.001}}}},"chargedEventCounts":{"free":2,"tier":3}}"#)?
+    actor.restore_charging(run, std.json.Value.parse(r#"{"chargedEventCounts":{"retired":5}}"#)?)?
+    assert actor.remaining_microusd() == u64.MAX && actor.total_charged() == 0
+    assert actor.get_charged_event_count("retired") == 5 && actor.get_charged_event_count("tier") == 3
+    assert actor.chargeable_within_limit("free")? == u64.MAX
+    assert reserve_charge(mut actor.billing, "free", 2, "one")? == 2
+    assert (try reserve_charge(mut actor.billing, "tier", 1, "two")) is .Err(_)
+    assert actor.chargeable_within_limit("paid")? == u64.MAX / 1000
+    let zero = Actor.loopback(1)
+    zero.restore_charging(std.json.Value.parse(r#"{"options":{"maxTotalChargeUsd":0},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"paid":{"eventPriceUsd":1}}}}}"#)?)?
+    assert zero.is_event_charge_limit_reached("paid")?
+    assert reserve_charge(mut zero.billing, "paid", 2, "three")? == 0
+}
+
+test "Local charges can simulate the budget and ordinary writes need no pricing model" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let local = Actor.init()?
+        let row = std.json.Value.parse("{}")?
+        assert local.charge("page", 1, "ordinary")?.charged_count == 0
+        assert local.push_data_with_charging([row.clone()], "page", "other")?.charged_count == 0
+        assert local_rows(local, "default")?.len() == 1
+        let flat = Actor.loopback(1)
+        flat.restore_charging(std.json.Value.parse(r#"{"pricingInfo":{"pricingModel":"FLAT_PRICE_PER_MONTH"}}"#)?)?
+        assert flat.charge("page", 1, "flat")?.charged_count == 0
+        std.sim.Env.set_var("ACTOR_TEST_PAY_PER_EVENT", "true")
+        std.sim.Env.set_var("ACTOR_MAX_TOTAL_CHARGE_USD", "2")
+        let simulated = Actor.init()?
+        assert simulated.charge("page", 1, "first")?.charged_count == 1
+        let result = simulated.push_data_with_charging([row.clone(), row.clone()], "page", "last")?
+        assert result.event_charge_limit_reached && result.charged_count == 1
+        assert simulated.total_charged() == 2_000_000 && local_rows(simulated, "default")?.len() == 2
     }
 }

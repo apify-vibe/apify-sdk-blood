@@ -22,11 +22,10 @@ priv fn restore_counts(mut budget: ChargeBudget, counts: std.json.Value) fails {
         let .Some(count) = values[i].as_u64() else { fail apify_client.ActorError { message: "Invalid event count" } }
         let current = budget.counts.get_cloned_str(keys[i]) ?? 0
         if current >= count { continue }
-        let .Some(price) = budget.prices.get_cloned_str(keys[i]) else {
-            fail apify_client.ActorError { message: "Missing price for an earlier charge" }
-        }
+        // Preserve historical counts even when the current price table has changed.
+        let price = budget.prices.get_cloned_str(keys[i]) ?? 0
         let delta = count - current
-        if delta > (u64.MAX - budget.confirmed) / price { fail apify_client.ActorError { message: "Charge total overflow" } }
+        if price > 0 && delta > (u64.MAX - budget.confirmed) / price { fail apify_client.ActorError { message: "Charge total overflow" } }
         budget.confirmed += delta * price
         budget.remaining = budget.maximum - std.num.min(budget.maximum, budget.confirmed)
         budget.counts.insert(keys[i].clone(), count)
@@ -46,17 +45,27 @@ pub fn Actor.restore_charging(mut actor: Actor, run: std.json.Value, saved: std.
         return
     }
     let pricing = run.get("pricingInfo") ?? .Null
-    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT") { return }
+    if (pricing.get("pricingModel") ?? .Null).as_str() != .Some("PAY_PER_EVENT") {
+        actor.billing.non_metered = true
+        return
+    }
     let options = run.get("options") ?? .Null
-    let maximum = usd_to_micros(options.get("maxTotalChargeUsd") ?? .Null)?
+    let cap = options.get("maxTotalChargeUsd") ?? .Null
+    // Match Python: absent means uncapped. An explicit zero never grants spending.
+    let maximum = if cap.is_null() { u64.MAX } else { usd_to_micros(cap)? }
     let pricing_per_event = pricing.get("pricingPerEvent") ?? .Null
-    let events = pricing_per_event.get("actorChargeEvents") ?? .Null
+    let events = pricing_per_event.get("actorChargeEvents") ?? std.json.object().finish()
     let .Object { keys, values } = events else { fail apify_client.ActorError { message: "Missing run event prices" } }
     let budget = ChargeBudget { configured: true, maximum, remaining: maximum, persistent: true }
     for i in 0..keys.len() {
-        if keys[i].trim().is_empty() || budget.prices.contains_str(keys[i]) { fail apify_client.ActorError { message: "Invalid event name" } }
-        let amount = usd_to_micros(values[i].get("eventPriceUsd") ?? .Null)?
-        if amount == 0 { fail apify_client.ActorError { message: "Expected a positive event price" } }
+        if keys[i].trim().is_empty() || budget.prices.contains_str(keys[i]) || budget.tiered.contains(keys[i]) { fail apify_client.ActorError { message: "Invalid event name" } }
+        if !values[i].is_object() { fail apify_client.ActorError { message: "Invalid event price" } }
+        let flat = values[i].get("eventPriceUsd") ?? .Null
+        if flat.is_null() {
+            if !budget.tiered.insert(keys[i].clone()) { fail apify_client.ActorError { message: "Repeated event name" } }
+            continue
+        }
+        let amount = usd_to_micros(flat)?
         budget.prices.insert(keys[i].clone(), amount)
     }
     if (try run.get("chargedEventCounts")) is .Ok(counts) { restore_counts(mut budget, counts)? }

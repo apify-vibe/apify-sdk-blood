@@ -54,7 +54,9 @@ test "charges can settle completed work after aborting until the Actor exits" {
             let result = try actor.charge("page", 1, "final")
             let request = server.join()?
             assert request.starts_with("POST /v2/actor-runs/run1/charge HTTP/1.1")
-            assert result? == ChargeResult { charged_count: 1, remaining_microusd: 7 }
+            let confirmed = result?
+            assert confirmed.charged_count == 1 && confirmed.remaining_microusd == 7
+            assert !confirmed.event_charge_limit_reached && confirmed.chargeable_within_limit.get_cloned_str("page") == .Some(2)
         }
         actor.exit()
         assert actor.event_state.as_str() == .Some("persistState(false) ")
@@ -80,7 +82,8 @@ test "charges submit only affordable units and retain ambiguous reservations" {
             let server = fork { serve_request(listener, "201 Created", "{}")? }
             let result = try actor.charge("page", 5, "second", .Some("request1"))
             let request = server.join()?
-            assert result? == ChargeResult { charged_count: 2, remaining_microusd: 2 }
+            let confirmed = result?
+            assert confirmed.charged_count == 2 && confirmed.remaining_microusd == 2 && confirmed.event_charge_limit_reached
             assert request.starts_with("POST /v2/actor-runs/run1/charge HTTP/1.1")
             assert std.text.ascii_lower_str(request).contains("\r\nidempotency-key: second\r\n")
             let body = std.json.Value.parse(request.split("\r\n\r\n")[1])?
