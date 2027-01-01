@@ -1,0 +1,171 @@
+namespace apify_sdk
+
+priv fn queue_count(info: std.json.Value, field: str) -> u64 fails { apify_client.ActorError } {
+    let .Some(count) = (info.get(field) ?? .Null).as_u64() else { fail storage_error("Missing $field") }
+    count
+}
+
+pub fn RequestQueue.get_total_count(queue: RequestQueue, actor: Actor) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    queue_count(queue.get_info(actor)?, "totalRequestCount")?
+}
+
+pub fn RequestQueue.get_handled_count(queue: RequestQueue, actor: Actor) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    queue_count(queue.get_info(actor)?, "handledRequestCount")?
+}
+
+pub fn RequestQueue.get_pending_count(queue: RequestQueue, actor: Actor) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    queue_count(queue.get_info(actor)?, "pendingRequestCount")?
+}
+
+/// Waiting covers both this handle's outstanding leases and work held by other clients.
+pub fn RequestQueue.check_readiness(queue: RequestQueue, actor: Actor) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if !queue.is_empty(actor)? { return "ready" }
+    if queue.is_finished(actor)? { return "finished" }
+    "waiting"
+}
+
+pub fn RequestQueue.set_expected_request_processing_time(mut queue: RequestQueue, seconds: u64)
+    fails { apify_client.ActorError }
+{
+    if seconds == 0 { fail storage_error("Expected a positive processing duration") }
+    queue.expected_processing_secs = std.num.max(seconds, queue.expected_processing_secs)
+}
+
+/// A bare RequestQueue has no pacing policy. A throttling manager can consume this signal.
+pub fn RequestQueue.record_pacing_signal(queue: RequestQueue, signal: std.json.Value) -> bool {
+    let _ = queue
+    let _ = signal
+    false
+}
+
+pub fn RequestQueue.extend_request_processing_time(queue: RequestQueue, actor: Actor, request: std.json.Value, seconds: u64) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if seconds == 0 { fail storage_error("Expected a positive extension duration") }
+    let id = apify_client.storage_segment(storage_field(request, "id")?)?
+    if !queue.leased.contains(id) { return false }
+    // A local lease is valid until the consumer marks or reclaims the request.
+    if !actor.is_at_home() { return true }
+    let path = "request-queues/${queue.id}/requests/$id/lock?clientKey=${queue.client_key}&lockSecs=$seconds"
+    let response = sdk_request(actor, .Put, path)?
+    if response.status == 404 || response.status == 409 { return false }
+    let data = checked_json(response)?.get("data") ?? .Null
+    !storage_field(data, "lockExpiresAt")?.is_empty()
+}
+
+priv fn checked_batch(data: std.json.Value, expected: u64) -> Vec<std.json.Value> fails { apify_client.ActorError } {
+    let .List { items } = data.get("unprocessedRequests") ?? .Null else { fail storage_error("Missing batch results") }
+    if items.len() > 0 { fail storage_error("Queue batch has unprocessed requests") }
+    let .List { items: done } = data.get("processedRequests") ?? .Null else { fail storage_error("Missing processed requests") }
+    if done.len() != expected { fail storage_error("Incomplete queue batch") }
+    [done[i].clone() for i in 0..done.len()]
+}
+
+/// Wait for every batch. The platform accepts at most 25 requests per HTTP call.
+pub fn RequestQueue.add_requests_batched(queue: RequestQueue, actor: Actor, requests: [std.json.Value], batch_size: u64 = 1000, forefront: bool = false) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if batch_size == 0 { fail storage_error("Expected a positive batch size") }
+    let size = if actor.is_at_home() { std.num.min(batch_size, 25u64) } else { batch_size }
+    let ids: Vec<str> = []
+    let known: Map<str, str> = Map.new()
+    let entries: Vec<QueueEntry> = []
+    if !actor.is_at_home() {
+        entries = read_queue(actor, queue.id)?
+        for entry in entries {
+            known.insert(storage_field(entry.request, "uniqueKey")?, storage_field(entry.request, "id")?)
+        }
+        if forefront { entries.reverse() }
+    }
+    let start: u64 = 0
+    while start < requests.len() {
+        let end = start + std.num.min(requests.len() - start, size)
+        let batch: buf<std.json.Value> = std.buf.new()
+        let pending: Set<str> = Set.new()
+        for i in start..end {
+            let key = storage_field(requests[i], "uniqueKey")?
+            if key.is_empty() || storage_field(requests[i], "url")?.is_empty() { fail storage_error("Missing URL or unique key") }
+            if (try known.get(key)) is .Ok(_) || !pending.insert(key.clone()) { continue }
+            if actor.is_at_home() {
+                batch.push(updated_request(requests[i], "", false)?)
+            } else {
+                let id = "r${entries.len()}"
+                entries.push(QueueEntry { request: updated_request(requests[i], id, false)? })
+                known.insert(key.clone(), id.clone())
+            }
+        }
+        if batch.len() > 0 {
+            let path = "request-queues/${queue.id}/requests/batch?clientKey=${queue.client_key}&forefront=$forefront"
+            let data = sdk_data(actor, .Post, path, .Some(.List { items: batch }))?
+            for result in checked_batch(data, pending.len())? {
+                let key = storage_field(result, "uniqueKey")?
+                if !pending.remove(key) { fail storage_error("Unexpected queue batch key") }
+                known.insert(key.clone(), apify_client.storage_segment(storage_field(result, "requestId")?)?)
+            }
+        }
+        for i in start..end {
+            let key = storage_field(requests[i], "uniqueKey")?
+            let .Ok(id) = try known.get(key) else { fail storage_error("Missing batch request ID") }
+            ids.push(id.clone())
+        }
+        start = end
+    }
+    if !actor.is_at_home() && !requests.is_empty() {
+        if forefront { entries.reverse() }
+        save_entries(actor, queue.id, entries)?
+    }
+    ids
+}
+
+/// Preserve the queue identity. Abort on partial deletion or concurrent additions.
+pub fn RequestQueue.purge(mut queue: RequestQueue, actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    if actor.is_at_home() {
+        let path = "request-queues/${queue.id}/requests"
+        let remaining = queue.get_total_count(actor)?
+        loop {
+            let page = sdk_data(actor, .Get, "$path?limit=25")?
+            let .List { items } = page.get("items") ?? .Null else { fail storage_error("Missing purge page") }
+            if items.len() == 0 { break }
+            if items.len() > remaining || items.len() > 25 { fail storage_error("Queue changed during purge") }
+            let deleting: buf<std.json.Value> = std.buf.new()
+            let pending: Set<str> = Set.new()
+            for i in 0..items.len() {
+                let id = apify_client.storage_segment(storage_field(items[i], "id")?)?
+                if !pending.insert(id.clone()) { fail storage_error("Duplicate purge request") }
+                let body = std.json.object()
+                body.push("id", .Str(id.clone()))
+                deleting.push(body.finish())
+            }
+            let data = sdk_data(actor, .Delete, "$path/batch", .Some(.List { items: deleting }))?
+            for result in checked_batch(data, items.len())? {
+                let id = storage_field(result, "id")?
+                if !pending.remove(id) { fail storage_error("Unexpected deleted request") }
+                let _ = queue.leased.remove(id)
+            }
+            remaining -= items.len()
+        }
+    } else {
+        save_entries(actor, queue.id, [])?
+    }
+    queue.leased = Set.new()
+}
