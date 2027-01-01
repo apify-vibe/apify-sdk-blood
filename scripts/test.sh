@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 engine=${CONTAINER_ENGINE:-podman}
-image=localhost/apify-sdk-blood-tests
-"$engine" build -t "$image" -f Containerfile .
+# Other worktrees can update this tag between the build and the run.
+image=$("$engine" build -q -t localhost/apify-sdk-blood-tests -f Containerfile .)
 "$engine" run --rm --init --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges --memory 2g --memory-swap 2g --cpus 2 \
     --pids-limit 256 --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
