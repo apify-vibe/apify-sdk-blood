@@ -1,0 +1,61 @@
+namespace apify_sdk
+
+test "per-handle snapshots count storage calls, not items or validation failures" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let dataset = actor.open_dataset()?
+        let before = dataset.stats()
+        let rows = std.json.Value.parse(r#"[{"i":1},{"i":2}]"#)?
+        dataset.push_data(actor, rows)?
+        let invalid: Option<()> = try dataset.push_data(actor, .Bool(false))
+        assert invalid is .None
+        assert dataset.values(actor)?.len() == 2
+        assert dataset.stats() == DatasetStats { read_count: 1, write_count: 1 }
+        assert before.read_count == 0 && before.write_count == 0
+        assert actor.open_dataset()?.stats() == before
+
+        let store = actor.open_key_value_store()?
+        store.set_value(actor, "a", rows)?
+        store.set_record(actor, "b", StorageRecord { data: [64], content_type: "text/plain" })?
+        store.entries(actor) { _, _ => () }?
+        assert store.get_value(actor, "missing")? is .None
+        store.set_value(actor, "b", .Null)?
+        assert store.stats() == KeyValueStoreStats { read_count: 3, write_count: 2, delete_count: 1, list_count: 1 }
+
+        let queue = actor.open_request_queue()?
+        let first = std.json.Value.parse(r#"{"url":"https://example.com/a","uniqueKey":"one"}"#)?
+        let second = std.json.Value.parse(r#"{"url":"https://example.com/b","uniqueKey":"two"}"#)?
+        assert queue.fetch_next_request(actor)? is .None
+        let _ = queue.add_requests_batched(actor, [first.clone(), second.clone()])?
+        assert !queue.is_empty(actor)?
+        let assert .Some(a) = queue.fetch_next_request(actor)?
+        queue.reclaim_request(actor, a)?
+        let assert .Some(b) = queue.fetch_next_request(actor)?
+        queue.mark_request_handled(actor, b)?
+        assert queue.stats() == RequestQueueStats { write_count: 3, head_item_read_count: 3 }
+    }
+}
+
+test "platform counters include each list page and failed backend attempts" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let store = actor.open_key_value_store()?
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "200 OK", r#"{"data":{"items":[{"key":"a"}],"isTruncated":true,"nextExclusiveStartKey":"a"}}"#)?
+                let _ = serve_request(listener, "200 OK", r#"{"data":{"items":[{"key":"b"}]}}"#)?
+                let _ = serve_request(listener, "403 Forbidden", "{}")?
+            }
+            let keys: Option<Vec<str>> = try store.list_keys(actor)
+            let denied: Option<()> = try store.set_value(actor, "c", .Bool(true))
+            server.join()?
+            assert keys == .Some(["a", "b"])
+            assert denied is .None
+        }
+        assert store.stats() == KeyValueStoreStats { read_count: 0, write_count: 1, delete_count: 0, list_count: 2 }
+    }
+}

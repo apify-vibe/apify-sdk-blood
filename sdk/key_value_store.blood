@@ -20,6 +20,7 @@ pub fn KeyValueStore.get_value(store: KeyValueStore, actor: Actor, key: str) -> 
 {
     ensure_open(actor)?
     let name = record_name(key)?
+    let _ = store.reads.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Get, "key-value-stores/${store.id}/records/$name")?
         if response.status == 404 { return .None }
@@ -38,6 +39,7 @@ pub fn KeyValueStore.set_value(store: KeyValueStore, actor: Actor, key: str, val
     ensure_open(actor)?
     let name = record_name(key)?
     if value.is_null() { return store.delete(actor, key)? }
+    let _ = store.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         return check_storage_status(sdk_request(actor, .Put, "key-value-stores/${store.id}/records/$name", .Some(value.clone()))?)?
     }
@@ -52,6 +54,7 @@ pub fn KeyValueStore.delete(store: KeyValueStore, actor: Actor, key: str)
 {
     ensure_open(actor)?
     let name = record_name(key)?
+    let _ = store.deletes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Delete, "key-value-stores/${store.id}/records/$name")?
         if response.status != 404 { check_storage_status(response)? }
@@ -77,6 +80,7 @@ pub fn KeyValueStore.list_keys(store: KeyValueStore, actor: Actor) -> Vec<str>
     if actor.is_at_home() {
         let next = ""
         loop {
+            let _ = store.lists.fetch_add(1, .Relaxed)
             let page = sdk_data(actor, .Get, "key-value-stores/${store.id}/keys$next")?
             let .List { items } = page.get("items") ?? .Null else { fail storage_error("Missing record list") }
             for i in 0..items.len() { keys.push(storage_field(items[i], "key")?) }
@@ -87,6 +91,7 @@ pub fn KeyValueStore.list_keys(store: KeyValueStore, actor: Actor) -> Vec<str>
         }
         return keys
     }
+    let _ = store.lists.fetch_add(1, .Relaxed)
     let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
     if !std.sys.Fs.exists(folder)? { return keys }
     for entry in std.sys.Fs.list(folder)? {
@@ -154,6 +159,7 @@ pub fn KeyValueStore.get_record(store: KeyValueStore, actor: Actor, key: str) ->
 {
     ensure_open(actor)?
     let name = record_name(key)?
+    let _ = store.reads.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Get, "key-value-stores/${store.id}/records/$name")?
         if response.status == 404 { return .None }
@@ -181,11 +187,13 @@ pub fn KeyValueStore.set_record(store: KeyValueStore, actor: Actor, key: str, re
         fail storage_error("Invalid content type")
     }
     if actor.is_at_home() {
+        let _ = store.writes.fetch_add(1, .Relaxed)
         let path = "key-value-stores/${store.id}/records/$name"
         return check_storage_status(sdk_request(actor, .Put, path, .None, .Some(record.clone()))?)?
     }
     // A bare binary file must never shadow another record's .json file or sidecar.
     if name.ends_with(".json") { fail storage_error("Reserved suffix for local binary records") }
+    let _ = store.writes.fetch_add(1, .Relaxed)
     let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
     std.sys.Fs.make_dir_all(folder)?
     let path = "$folder/$name"

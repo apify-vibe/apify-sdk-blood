@@ -1,0 +1,46 @@
+namespace apify_sdk
+
+// Count calls issued by this handle, including failed backend attempts.
+// Snapshots own their values so callers can compare them over time.
+@derive(Copy, Eq, Show)
+pub struct DatasetStats {
+    pub read_count: u64
+    pub write_count: u64
+}
+
+pub fn Dataset.stats(storage: Dataset) -> DatasetStats {
+    DatasetStats {
+        read_count: storage.reads.load(.Relaxed)
+        write_count: storage.writes.load(.Relaxed)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyValueStoreStats {
+    pub read_count: u64
+    pub write_count: u64
+    pub delete_count: u64
+    pub list_count: u64
+}
+
+pub fn KeyValueStore.stats(storage: KeyValueStore) -> KeyValueStoreStats {
+    KeyValueStoreStats {
+        read_count: storage.reads.load(.Relaxed)
+        write_count: storage.writes.load(.Relaxed)
+        delete_count: storage.deletes.load(.Relaxed)
+        list_count: storage.lists.load(.Relaxed)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequestQueueStats {
+    pub write_count: u64
+    pub head_item_read_count: u64
+}
+
+pub fn RequestQueue.stats(storage: RequestQueue) -> RequestQueueStats {
+    RequestQueueStats {
+        write_count: storage.writes.load(.Relaxed)
+        head_item_read_count: storage.head_item_reads.load(.Relaxed)
+    }
+}

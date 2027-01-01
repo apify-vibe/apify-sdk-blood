@@ -44,9 +44,7 @@ pub fn RequestQueue.set_expected_request_processing_time(mut queue: RequestQueue
 }
 
 /// A bare RequestQueue has no pacing policy. A throttling manager can consume this signal.
-pub fn RequestQueue.record_pacing_signal(queue: RequestQueue, signal: std.json.Value) -> bool {
-    let _ = queue
-    let _ = signal
+pub fn RequestQueue.record_pacing_signal(_queue: RequestQueue, _signal: std.json.Value) -> bool {
     false
 }
 
@@ -112,6 +110,7 @@ pub fn RequestQueue.add_requests_batched(queue: RequestQueue, actor: Actor, requ
         }
         if batch.len() > 0 {
             let path = "request-queues/${queue.id}/requests/batch?clientKey=${queue.client_key}&forefront=$forefront"
+            let _ = queue.writes.fetch_add(1, .Relaxed)
             let data = sdk_data(actor, .Post, path, .Some(.List { items: batch }))?
             for result in checked_batch(data, pending.len())? {
                 let key = storage_field(result, "uniqueKey")?
@@ -128,6 +127,7 @@ pub fn RequestQueue.add_requests_batched(queue: RequestQueue, actor: Actor, requ
     }
     if !actor.is_at_home() && !requests.is_empty() {
         if forefront { entries.reverse() }
+        let _ = queue.writes.fetch_add(1, .Relaxed)
         save_entries(actor, queue.id, entries)?
     }
     ids

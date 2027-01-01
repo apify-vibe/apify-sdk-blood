@@ -23,6 +23,7 @@ pub fn Dataset.push_data(dataset: Dataset, actor: Actor, value: std.json.Value)
         for i in 0..items.len() { if !items[i].is_object() { fail storage_error("Expected dataset objects") } }
         if items.len() == 0 { return }
     } else if !value.is_object() { fail storage_error("Expected a dataset object or array") }
+    let _ = dataset.writes.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Post, "datasets/${dataset.id}/items", .Some(value.clone()))?
         return check_storage_status(response)?
@@ -40,6 +41,7 @@ pub fn Dataset.get_data(dataset: Dataset, actor: Actor, offset: u64 = 0, limit: 
 {
     ensure_open(actor)?
     if limit == 0 { return [] }
+    let _ = dataset.reads.fetch_add(1, .Relaxed)
     if actor.is_at_home() {
         let response = sdk_request(actor, .Get, "datasets/${dataset.id}/items?offset=$offset&limit=$limit")?
         let .List { items } = checked_json(response)? else { fail storage_error("Expected dataset array") }
