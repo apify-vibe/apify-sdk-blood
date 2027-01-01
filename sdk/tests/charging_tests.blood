@@ -39,6 +39,31 @@ test "charges divide before multiplying even near the integer maximum" {
 }
 
 @timeout(ms: 10000)
+test "charges can settle completed work after aborting until the Actor exits" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        actor.configure_charging(10, fixture_prices(3))?
+        let _ = actor.on("persistState", record_event)?
+        actor.handle_event(r#"{"name":"aborting"}"#)?
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        scope {
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let result = try actor.charge("page", 1, "final")
+            let request = server.join()?
+            assert request.starts_with("POST /v2/actor-runs/run1/charge HTTP/1.1")
+            assert result? == ChargeResult { charged_count: 1, remaining_microusd: 7 }
+        }
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        assert (try actor.charge("page", 1, "late")) is .Err(_)
+        assert actor.remaining_microusd() == 7
+    }
+}
+
+@timeout(ms: 10000)
 test "charges submit only affordable units and retain ambiguous reservations" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {

@@ -11,6 +11,36 @@ test "run transitions require an open platform Actor and run ID" {
         assert (try actor.reboot()) is .Err(_)
         actor.exit()
         assert (try actor.metamorph("other", .Null)) is .Err(_)
+        for event in [r#"{"name":"migrating"}"#, r#"{"name":"aborting"}"#] {
+            let finishing = fixture_run(1)
+            finishing.handle_event(event)?
+            let assert .Err(err) = try finishing.metamorph("other", .Null)
+            assert err.message == "Cannot metamorph after event shutdown"
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "run transition through reboot after migrating preserves the single final persistence event" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let _ = actor.on("persistState", record_event)?
+        actor.handle_event(r#"{"name":"migrating"}"#)?
+        assert actor.event_state.as_str() == .Some("persistState(true) ")
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let result = try actor.reboot()
+            let request = server.join()?
+            assert request.starts_with("POST /v2/actor-runs/run1/reboot HTTP/1.1")
+            assert result?.get("id")?.as_str() == .Some("run1")
+        }
+        assert actor.closed
+        assert (try actor.reboot()) is .Err(_)
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(true) ")
     }
 }
 

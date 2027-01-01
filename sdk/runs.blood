@@ -2,7 +2,7 @@ namespace apify_sdk
 
 priv fn ensure_run(actor: Actor) fails { apify_client.ActorError } {
     ensure_open(actor)?
-    if actor.client is .None || actor.run_id.is_empty() || actor.events.finished {
+    if actor.client is .None || actor.run_id.is_empty() {
         fail apify_client.ActorError { message: "Expected an active platform run" }
     }
     let _ = apify_client.storage_segment(actor.run_id)?
@@ -17,6 +17,7 @@ pub fn Actor.metamorph(
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
+    if actor.events.finished { fail apify_client.ActorError { message: "Cannot metamorph after event shutdown" } }
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
     persist_event(mut actor, false)
     let run = client.metamorph(actor.run_id, target_actor_id, input, build)?
@@ -32,7 +33,8 @@ pub fn Actor.reboot(mut actor: Actor) -> std.json.Value
 {
     ensure_run(actor)?
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
-    persist_event(mut actor, false)
+    // Migration or graceful abort may already have sent the final persistence signal.
+    if !actor.events.finished { persist_event(mut actor, false) }
     let run = client.reboot(actor.run_id)?
     close_actor(mut actor)
     run
