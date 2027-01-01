@@ -1,0 +1,44 @@
+namespace apify_sdk
+
+test "proxy URLs rotate and a custom session stays on the same endpoint" {
+    let a = "http://one.example:8000"
+    let b = "https://two.example:8080"
+    let config = ProxyConfiguration.custom([a.clone(), b.clone()])?
+    assert config.new_url(.Some("a.b_~"))? == a
+    assert config.new_url(.Some("a.b_~"))? == a
+    assert config.new_url(.Some("next"))? == b
+    assert config.new_url()? == a
+    assert config.new_url()? == b
+    assert config.new_url(.Some("next"))? == b
+    for bad in ["", "session-a", "x,groups-any", "a@b", "123456789012345678901234567890123456789012345678901"] {
+        assert (try config.new_url(.Some(bad.clone()))) is .Err(_)
+    }
+}
+
+test "proxy settings reject invalid custom endpoints" {
+    assert (try ProxyConfiguration.custom([])) is .Err(_)
+    for bad in ["file:///tmp", "ftp://example.org", "http://one/path", "http://host?q", "http://host\r\n"] {
+        assert (try ProxyConfiguration.custom([bad.clone()])) is .Err(_)
+    }
+}
+
+test "proxy settings use simulated run environment and escape user information" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        assert (try ProxyConfiguration.apify([])) is .Err(_)
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "proxy.example")
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "8000")
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "a@b:c/d")
+        let config = ProxyConfiguration.apify(["A", "B"], "us")?
+        let url = config.new_url(.Some("one"))?
+        assert url == "http://groups-A+B,session-one,country-US:a%40b%3Ac%2Fd@proxy.example:8000"
+        let auto = ProxyConfiguration.apify([])?
+        assert auto.new_url()? == "http://auto:a%40b%3Ac%2Fd@proxy.example:8000"
+        assert (try ProxyConfiguration.apify(["A+bad"])) is .Err(_)
+        assert (try ProxyConfiguration.apify([], "1X")) is .Err(_)
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "65536")
+        assert (try ProxyConfiguration.apify([])) is .Err(_)
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "8000")
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "host/other")
+        assert (try ProxyConfiguration.apify([])) is .Err(_)
+    }
+}

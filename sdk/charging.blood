@@ -1,0 +1,70 @@
+namespace apify_sdk
+
+priv struct ChargeBudget {
+    configured: bool = false
+    remaining: u64 = 0
+    prices: Map<str, u64> = Map.new()
+    reserved: Map<str, bool> = Map.new()
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChargeResult {
+    pub charged_count: u64
+    pub remaining_microusd: u64
+}
+
+/// Set once, in millionths of a US dollar. Use the remaining run budget
+/// after accounting for earlier charges and any other sources of spending.
+pub fn Actor.configure_charging(mut actor: Actor, remaining_microusd: u64, move prices: Map<str, u64>)
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if actor.billing.configured { fail apify_client.ActorError { message: "Charge budget already configured" } }
+    for event in prices.keys_view() {
+        if event.trim().is_empty() || (prices.get_cloned_str(event) ?? 0) == 0 {
+            fail apify_client.ActorError { message: "Expected a named event with a positive price" }
+        }
+    }
+    actor.billing = ChargeBudget { configured: true, remaining: remaining_microusd, prices }
+}
+
+pub fn Actor.remaining_microusd(actor: Actor) -> u64 {
+    actor.billing.remaining
+}
+
+/// Reserve before the request. Even if the connection fails, the server may
+/// already have applied the charge. Never automatically retry or release it.
+priv fn reserve_charge(mut budget: ChargeBudget, event_name: str, count: u64, key: str) -> u64
+    fails { apify_client.ActorError }
+{
+    if !budget.configured { fail apify_client.ActorError { message: "Set a charge budget first" } }
+    if count == 0 || key.is_empty() || key.trim() != key || !http.is_valid_request_header("Idempotency-Key", key) {
+        fail apify_client.ActorError { message: "Expected a positive count and an idempotency key" }
+    }
+    if budget.reserved.contains_str(key) { fail apify_client.ActorError { message: "Charge key already reserved" } }
+    let .Some(price) = budget.prices.get_cloned_str(event_name) else {
+        fail apify_client.ActorError { message: "Unknown charge event" }
+    }
+    // Dividing first guarantees the product fits even when count is u64.MAX.
+    let allowed = std.num.min(count, budget.remaining / price)
+    if allowed > 0 {
+        budget.reserved.insert(key.clone(), true)
+        budget.remaining -= allowed * price
+    }
+    allowed
+}
+
+/// A batch can be partially fulfilled. Only perform the returned number of units.
+pub fn Actor.charge(
+    mut actor: Actor, event_name: str, count: u64, idempotency_key: str, request_id: Option<str> = .None,
+) -> ChargeResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if request_id is .Some(id) && id.trim().is_empty() { fail apify_client.ActorError { message: "Missing request ID" } }
+    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    let allowed = reserve_charge(mut actor.billing, event_name, count, idempotency_key)?
+    if allowed > 0 { client.charge(actor.run_id, event_name, allowed, idempotency_key, request_id)? }
+    ChargeResult { charged_count: allowed, remaining_microusd: actor.billing.remaining }
+}

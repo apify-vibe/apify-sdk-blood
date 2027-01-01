@@ -1,0 +1,101 @@
+namespace apify_sdk
+
+/// This object and returned URLs can contain credentials. Never log either.
+pub struct ProxyConfiguration {
+    priv urls: Vec<str> = []
+    priv next: u64 = 0
+    priv sessions: Map<str, u64> = Map.new()
+    priv authority: str = ""
+    priv groups: str = ""
+    priv country: str = ""
+}
+
+/// Custom HTTP(S) proxy endpoints. Select in order, reusing a session's first choice.
+pub fn ProxyConfiguration.custom(move urls: Vec<str>) -> ProxyConfiguration fails { apify_client.ActorError } {
+    if urls.is_empty() { fail apify_client.ActorError { message: "Empty proxy list" } }
+    for url in urls {
+        let .Ok(parsed) = try std.url.parse(url) else { fail apify_client.ActorError { message: "Invalid proxy URL" } }
+        if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty()
+            || url.contains("?") || url.contains("#") || (parsed.path != "/" && !parsed.path.is_empty()) {
+            fail apify_client.ActorError { message: "Invalid proxy URL" }
+        }
+        let bytes: [u8] = url
+        for b in bytes {
+            if b <= 32 || b == 127 { fail apify_client.ActorError { message: "Invalid proxy URL" } }
+        }
+    }
+    ProxyConfiguration { urls }
+}
+
+priv fn valid_proxy_part(value: str, session: bool) -> bool {
+    if value.is_empty() { return false }
+    let bytes: [u8] = value
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '_' || (session && (b == '.' || b == '~')) { continue }
+        return false
+    }
+    true
+}
+
+/// Read only run-specific proxy settings, without making a network request.
+/// Supports standard two-letter country codes and explicit group names.
+pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "") -> ProxyConfiguration
+    needs { std.sys.Env } fails { apify_client.ActorError }
+{
+    let host = std.os.env("APIFY_PROXY_HOSTNAME") ?? ""
+    let port = std.num.parse_u64(std.os.env("APIFY_PROXY_PORT") ?? "") ?? 0
+    let password = std.os.env("APIFY_PROXY_PASSWORD") ?? ""
+    if host.is_empty() || port == 0 || port > 65535 || password.is_empty() {
+        fail apify_client.ActorError { message: "Missing or invalid proxy settings" }
+    }
+    let bytes: [u8] = host
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' {
+            fail apify_client.ActorError { message: "Invalid proxy host" }
+        }
+    }
+    let codes: [u8] = country_code
+    if !country_code.is_empty() && (codes.len() != 2 || !std.text.is_ascii_alpha(codes[0]) || !std.text.is_ascii_alpha(codes[1])) {
+        fail apify_client.ActorError { message: "Expected a two-letter country code" }
+    }
+    let selection = ""
+    for group in groups {
+        if !valid_proxy_part(group, false) { fail apify_client.ActorError { message: "Invalid proxy group" } }
+        if !selection.is_empty() { selection.push("+") }
+        selection.push(group)
+    }
+    let escaped = ""
+    std.url.encode_component(mut escaped, password)
+    ProxyConfiguration { authority: "$escaped@$host:$port", groups: selection, country: std.text.ascii_upper_str(country_code) }
+}
+
+/// Omit the session for round-robin custom selection or a sessionless Apify Proxy URL.
+pub fn ProxyConfiguration.new_url(mut proxy: ProxyConfiguration, session_id: Option<str> = .None) -> str
+    fails { apify_client.ActorError }
+{
+    if session_id is .Some(id) && (id.len() > 50 || !valid_proxy_part(id, true)) {
+        fail apify_client.ActorError { message: "Invalid proxy session ID" }
+    }
+    if !proxy.urls.is_empty() {
+        if session_id is .Some(id) {
+            if proxy.sessions.get_cloned_str(id) is .Some(slot) { return proxy.urls[slot].clone() }
+            proxy.sessions.insert(id.clone(), proxy.next)
+        }
+        let selected = proxy.next
+        proxy.next = (proxy.next + 1) % proxy.urls.len()
+        return proxy.urls[selected].clone()
+    }
+    if proxy.authority.is_empty() { fail apify_client.ActorError { message: "Missing proxy configuration" } }
+    let user = ""
+    if !proxy.groups.is_empty() { user.push("groups-${proxy.groups}") }
+    if session_id is .Some(id) {
+        if !user.is_empty() { user.push(",") }
+        user.push("session-$id")
+    }
+    if !proxy.country.is_empty() {
+        if !user.is_empty() { user.push(",") }
+        user.push("country-${proxy.country}")
+    }
+    if user.is_empty() { user = "auto" }
+    "http://$user:${proxy.authority}"
+}

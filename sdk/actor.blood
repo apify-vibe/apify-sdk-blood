@@ -6,6 +6,11 @@ pub struct Actor {
     priv directory: str
     priv input_key: str
     priv closed: bool = false
+    priv run_id: str = ""
+    priv billing: ChargeBudget = ChargeBudget {}
+    priv events: EventRegistry = EventRegistry {}
+    /// State shared by synchronous event handlers. Persist it explicitly if needed.
+    pub event_state: std.json.Value = .Null
 }
 
 pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorError } {
@@ -21,7 +26,8 @@ priv fn init_actor(home: str, directory: str, key: str) -> Actor
 {
     let input_key = apify_client.storage_segment(key)?
     if home == "1" || home == "true" {
-        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key }
+        let run_id = std.os.env("ACTOR_RUN_ID") ?? ""
+        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key, run_id }
     }
     if home != "0" && home != "false" { fail apify_client.ActorError { message: "Invalid APIFY_IS_AT_HOME" } }
     if directory.is_empty() { fail apify_client.ActorError { message: "Missing local storage directory" } }
@@ -61,6 +67,13 @@ pub fn Actor.push_data(actor: Actor, item: std.json.Value)
 }
 
 pub fn Actor.exit(mut actor: Actor) {
+    if actor.closed { return }
+    finish_events(mut actor, false)
+    close_actor(mut actor)
+}
+
+priv fn close_actor(mut actor: Actor) {
     actor.closed = true
     actor.client = .None
+    actor.events.listeners = []
 }

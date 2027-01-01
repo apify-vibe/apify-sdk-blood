@@ -1,0 +1,39 @@
+namespace apify_sdk
+
+priv fn ensure_run(actor: Actor) fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    if actor.client is .None || actor.run_id.is_empty() || actor.events.finished {
+        fail apify_client.ActorError { message: "Expected an active platform run" }
+    }
+    let _ = apify_client.storage_segment(actor.run_id)?
+}
+
+/// Signal persistence before handing the run to another Actor. On success
+/// this handle becomes unusable. The caller should return from main.
+pub fn Actor.metamorph(
+    mut actor: Actor, target_actor_id: str, input: std.json.Value, build: Option<str> = .None,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    persist_event(mut actor, false)
+    let run = client.metamorph(actor.run_id, target_actor_id, input, build)?
+    close_actor(mut actor)
+    run
+}
+
+/// Request a new container for this run. The API response contains run
+/// details. A transport failure can leave the outcome unknown.
+pub fn Actor.reboot(mut actor: Actor) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    persist_event(mut actor, false)
+    let run = client.reboot(actor.run_id)?
+    close_actor(mut actor)
+    run
+}

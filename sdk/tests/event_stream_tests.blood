@@ -1,0 +1,70 @@
+namespace apify_sdk
+
+priv fn send_events(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buffer = std.bytes.Bytes.new()
+    let key = ""
+    while buffer.len() < 8192 && std.sys.Net.recv(peer, mut buffer)? > 0 {
+        let head = buffer.to_str() ?? ""
+        if !head.contains("\r\n\r\n") { continue }
+        for line in head.lines() {
+            if std.text.ascii_lower_str(line).starts_with("sec-websocket-key:") { key = line[18..].trim().clone() }
+        }
+        break
+    }
+    if key.is_empty() { return false }
+    let accept = http.websocket_accept_key(key)
+    let headers = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept"
+    std.sys.Net.send(peer, "HTTP/1.1 101 Switching Protocols\r\n$headers\r\n\r\n")?
+    let frames = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frames, true, 1, r#"{"name":"systemInfo","data":{"isCpuOverloaded":false}}"#, .None)
+    http.ws_encode_frame_into(mut frames, true, 1, r#"{"name":"migrating","data":{"timeRemainingSecs":20}}"#, .None)
+    http.ws_encode_frame_into(mut frames, true, 8, [], .None)
+    std.sys.Net.send(peer, frames.view_of())?
+    let close = std.bytes.Bytes.new()
+    std.sys.Net.recv(peer, mut close)? > 0
+}
+
+priv fn rejected(actor: Actor) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let .Ok(socket) = try actor.open_events() else { return true }
+    provide { tls.Unaudited } { socket.close(http.WsClose.normal(), 500) }
+    false
+}
+
+@timeout(ms: 10000)
+test "events WebSocket delivers messages in order and signals migration before closing" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.tasks.PoolTasks, std.sys.Net.Live,
+              std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let _ = actor.on("systemInfo", record_event)?
+        let _ = actor.on("migrating", record_event)?
+        let _ = actor.on("persistState", record_event)?
+        assert rejected(actor)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sim.Env.set_var("ACTOR_EVENTS_WEBSOCKET_URL", "ws://127.0.0.1:$port/events")
+        assert rejected(actor)
+        let local = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000 }
+        scope {
+            let server = fork { send_events(listener)? }
+            let result = try {
+                provide { tls.Unaudited } {
+                    let socket = actor.open_events(local)?
+                    defer socket.close(http.WsClose.normal(), 500)
+                    assert actor.read_events(mut socket, 1, 2000)? == 1
+                    assert actor.event_state.as_str() == .Some("systemInfo ")
+                    assert actor.read_events(mut socket, 1, 2000)? == 1
+                    assert actor.read_events(mut socket, 1, 2000)? == 0
+                }
+            }
+            assert server.join()?
+            result?
+        }
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("systemInfo migrating persistState(true) ")
+    }
+}

@@ -1,0 +1,80 @@
+namespace apify_sdk
+
+test "run transitions require an open platform Actor and run ID" {
+    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let local = Actor.init()?
+        assert (try local.reboot()) is .Err(_)
+        assert (try local.metamorph("other", .Null)) is .Err(_)
+        let actor = fixture_run(1)
+        actor.run_id = ""
+        assert (try actor.reboot()) is .Err(_)
+        actor.exit()
+        assert (try actor.metamorph("other", .Null)) is .Err(_)
+    }
+}
+
+@timeout(ms: 10000)
+test "run transition through reboot signals persistence once and closes the handle" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let _ = actor.on("persistState", record_event)?
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let result = try actor.reboot()
+            let request = server.join()?
+            assert result?.get("id")?.as_str() == .Some("run1")
+            assert request.starts_with("POST /v2/actor-runs/run1/reboot HTTP/1.1")
+            assert request.ends_with("\r\n\r\n")
+        }
+        assert actor.closed && !actor.is_at_home()
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+    }
+}
+
+@timeout(ms: 10000)
+test "run transition through metamorph signals persistence once and closes the handle" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let _ = actor.on("persistState", record_event)?
+        let input = std.json.Value.parse(r#"{"task":"finish"}"#)?
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let result = try actor.metamorph("owner/other", input, .Some("v1"))
+            let request = server.join()?
+            assert result?.get("id")?.as_str() == .Some("run1")
+            assert request.starts_with("POST /v2/actor-runs/run1/metamorph?targetActorId=owner~other&build=v1 HTTP/1.1")
+            assert std.json.Value.parse(request.split("\r\n\r\n")[1])? == input
+        }
+        assert actor.closed && !actor.is_at_home()
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+    }
+}
+
+@timeout(ms: 10000)
+test "run transition errors reach the caller without closing the handle" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let _ = actor.on("persistState", record_event)?
+        scope {
+            let server = fork { serve_request(listener, "400 Bad Request", "{}")? }
+            let result = try actor.reboot()
+            let _ = server.join()?
+            assert result is .Err(_)
+        }
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        assert !actor.closed && actor.is_at_home()
+        actor.exit()
+    }
+}

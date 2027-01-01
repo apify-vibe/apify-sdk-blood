@@ -1,0 +1,53 @@
+namespace apify_sdk
+
+priv fn record_event(event: ActorEvent, mut state: std.json.Value) {
+    let events = state.as_str() ?? ""
+    events.push(event.name)
+    if event.name == "persistState" {
+        let migrating = event.data.get("isMigrating") ?? .Null
+        events.push(if migrating == .Bool(true) { "(true)" } else { "(false)" })
+    }
+    events.push(" ")
+    state = .Str(events)
+}
+
+test "events use the simulated environment and clock and notify once at exit" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sim.SimClockStore(), std.sim.SimClock } {
+        std.sim.Env.set_var("APIFY_LOCAL_STORAGE_DIR", "sandbox")
+        std.sim.Env.set_var("APIFY_INPUT_KEY", "old")
+        std.sim.Env.set_var("ACTOR_INPUT_KEY", "__CLI_INPUT")
+        let actor = Actor.init()?
+        assert actor.directory == "sandbox" && actor.input_key == "__CLI_INPUT"
+        let one = actor.on("persistState", record_event)?
+        let two = actor.on("persistState", record_event)?
+        assert actor.off(one) && !actor.off(one)
+        std.sim.ClockCtrl.advance(59_999_999_999)
+        actor.tick()?
+        assert actor.event_state is .Null
+        std.sim.ClockCtrl.advance(1)
+        actor.tick()?
+        actor.tick()?
+        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        actor.exit()
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("persistState(false) persistState(false) ")
+        assert !actor.off(two)
+        assert (try actor.on("test", record_event)) is .Err(_)
+        assert (try actor.tick()) is .Err(_)
+    }
+}
+
+test "events reject malformed messages and reserve the virtual persistence event" {
+    provide { std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        let actor = Actor.init()?
+        let _ = actor.on("aborting", record_event)?
+        let _ = actor.on("persistState", record_event)?
+        for bad in ["{", "{}", r#"{"name":"persistState"}"#, r#"{"name":"aborting","data":"bad"}"#] {
+            assert (try actor.handle_event(bad)) is .Err(_)
+        }
+        actor.handle_event(r#"{"name":"aborting"}"#)?
+        assert (try actor.handle_event(r#"{"name":"aborting"}"#)) is .Err(_)
+        actor.exit()
+        assert actor.event_state.as_str() == .Some("aborting persistState(false) ")
+    }
+}

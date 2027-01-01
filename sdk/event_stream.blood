@@ -1,0 +1,51 @@
+namespace apify_sdk
+
+/// The caller owns the connection. Keep it open between reads to preserve
+/// messages that arrived together and close it when the run ends.
+pub fn Actor.open_events(actor: Actor, config: http.WsDialConfig = http.WsDialConfig {}) -> http.WsConn
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.events.finished { fail apify_client.ActorError { message: "Event stream finished" } }
+    let endpoint = std.os.env("ACTOR_EVENTS_WEBSOCKET_URL") ?? ""
+    if endpoint.is_empty() { fail apify_client.ActorError { message: "Missing event URL" } }
+    provide { tls.Unaudited } {
+        http.WsConn.connect(endpoint, [], .None, config) catch {
+            _ => fail apify_client.ActorError { message: "Could not open event stream" }
+        }
+    }
+}
+
+/// Read one batch without closing the socket on a timeout or count limit.
+pub fn Actor.read_events(
+    mut actor: Actor, mut socket: http.WsConn, max_events: u64 = 100, timeout_ms: u64 = 5000,
+) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.events.finished || max_events == 0 { return 0 }
+    if timeout_ms == 0 { fail apify_client.ActorError { message: "Missing event timeout" } }
+    provide { tls.Unaudited } {
+        let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+        let count: u64 = 0
+        while count < max_events && !actor.events.finished {
+            actor.tick()?
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            let poll_until = std.num.min(deadline, http.read_deadline(now, 1000))
+            match try socket.next_event(poll_until) {
+                .Ok(.Some(.Message(.Text(text)))) => {
+                    actor.handle_event(text)?
+                    count += 1
+                }
+                .Ok(.Some(.Message(.Binary(_)))) => fail apify_client.ActorError { message: "Expected a text event" }
+                .Ok(.None) | .Ok(.Some(.Closed(_))) => break
+                .Ok(_) | .Err(.Transport(.Timeout { .. })) => continue
+                .Err(_) => fail apify_client.ActorError { message: "Event stream failed" }
+            }
+        }
+        count
+    }
+}

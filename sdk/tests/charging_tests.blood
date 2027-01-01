@@ -1,0 +1,70 @@
+namespace apify_sdk
+
+priv fn fixture_run(port: u16) -> Actor {
+    let client = apify_client.ApifyClient.loopback(port)
+    Actor { client: .Some(client), input_key: "INPUT", directory: "", run_id: "run1" }
+}
+
+priv fn fixture_prices(price: u64) -> Map<str, u64> {
+    let prices: Map<str, u64> = Map.new()
+    prices.insert("page", price)
+    prices
+}
+
+test "charges reject local and closed Actors, invalid events and keys, and budget resets" {
+    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let local = Actor.init()?
+        assert (try local.configure_charging(10, fixture_prices(1))) is .Err(_)
+        let actor = fixture_run(1)
+        assert (try actor.charge("page", 1, "key")) is .Err(_)
+        assert (try actor.configure_charging(10, fixture_prices(0))) is .Err(_)
+        actor.configure_charging(10, fixture_prices(3))?
+        assert (try actor.configure_charging(100, fixture_prices(1))) is .Err(_)
+        assert (try actor.charge("unknown", 1, "key")) is .Err(_)
+        assert (try actor.charge("page", 0, "key")) is .Err(_)
+        for key in ["", " key", "key\r\nother", "key\x01"] { assert (try actor.charge("page", 1, key)) is .Err(_) }
+        actor.exit()
+        assert (try actor.charge("page", 1, "key")) is .Err(_)
+        assert actor.remaining_microusd() == 10
+    }
+}
+
+test "charges divide before multiplying even near the integer maximum" {
+    let actor = fixture_run(1)
+    actor.configure_charging(u64.MAX, fixture_prices(u64.MAX - 1))?
+    assert reserve_charge(mut actor.billing, "page", u64.MAX, "a")? == 1
+    assert actor.remaining_microusd() == 1
+    assert reserve_charge(mut actor.billing, "page", u64.MAX, "b")? == 0
+}
+
+@timeout(ms: 10000)
+test "charges submit only affordable units and retain ambiguous reservations" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        actor.configure_charging(14, fixture_prices(3))?
+        scope {
+            let down = fork { serve_request(listener, "503 Service Unavailable", "{}")? }
+            let failed = try actor.charge("page", 2, "first")
+            let _ = down.join()?
+            assert failed is .Err(_) && actor.remaining_microusd() == 8
+            assert (try actor.charge("page", 2, "first")) is .Err(_)
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let result = try actor.charge("page", 5, "second", .Some("request1"))
+            let request = server.join()?
+            assert result? == ChargeResult { charged_count: 2, remaining_microusd: 2 }
+            assert request.starts_with("POST /v2/actor-runs/run1/charge HTTP/1.1")
+            assert std.text.ascii_lower_str(request).contains("\r\nidempotency-key: second\r\n")
+            let body = std.json.Value.parse(request.split("\r\n\r\n")[1])?
+            assert body.get("eventName")?.as_str() == .Some("page")
+            assert body.get("count")?.as_u64() == .Some(2)
+            assert body.get("requestId")?.as_str() == .Some("request1")
+            assert (try actor.charge("page", 1, "second")) is .Err(_)
+            assert actor.charge("page", 1, "third")?.charged_count == 0
+        }
+        actor.exit()
+    }
+}

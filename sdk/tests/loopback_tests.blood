@@ -1,6 +1,6 @@
 namespace apify_sdk
 
-/// This fixture only handles a GET without a body or a POST of one flat JSON object.
+/// The test client sends small fixed-length requests, sometimes in several writes.
 priv fn serve_request(listener: std.os.Fd, status: str, body: str) -> str
     needs { std.sys.Net } fails { std.sys.IoError }
 {
@@ -10,8 +10,13 @@ priv fn serve_request(listener: std.os.Fd, status: str, body: str) -> str
     let request = ""
     while buffer.len() < 8192 && std.sys.Net.recv(peer, mut buffer)? > 0 {
         request = buffer.to_str() ?? ""
-        if request.starts_with("GET ") && request.ends_with("\r\n\r\n") { break }
-        if request.starts_with("POST ") && request.ends_with("}") { break }
+        if !request.contains("\r\n\r\n") { continue }
+        let head = request.split("\r\n\r\n")[0]
+        let length: u64 = 0
+        for line in std.text.ascii_lower_str(head).lines() {
+            if line.starts_with("content-length:") { length = std.num.parse_u64(line[15..].trim()) ?? 0 }
+        }
+        if request.len() >= head.len() + 4 + length { break }
     }
     let size = body.len()
     let headers = "Content-Type: application/json\r\nContent-Length: $size\r\nConnection: close"

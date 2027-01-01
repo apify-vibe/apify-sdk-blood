@@ -1,0 +1,96 @@
+namespace apify_sdk
+
+priv const PERSIST_INTERVAL_NS: u64 = 60_000_000_000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ActorEvent {
+    pub name: str
+    pub created_at: Option<str> = .None
+    pub data: std.json.Value = .Null
+}
+
+priv struct Listener {
+    id: u64
+    name: str
+    callback: fn(ActorEvent, mut std.json.Value) -> ()
+}
+
+priv struct EventRegistry {
+    listeners: Vec<Listener> = []
+    last_id: u64 = 0
+    last_tick: Option<u64> = .None
+    finished: bool = false
+}
+
+/// Returns a subscription ID. Handlers run synchronously in registration order.
+pub fn Actor.on(mut actor: Actor, name: str, callback: fn(ActorEvent, mut std.json.Value) -> ()) -> u64
+    needs { std.sys.Clock } fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if name.is_empty() || actor.events.finished { fail apify_client.ActorError { message: "Invalid event subscription" } }
+    actor.events.last_id += 1
+    let id = actor.events.last_id
+    actor.events.listeners.push(Listener { id, name: name.clone(), callback })
+    if actor.events.last_tick is .None { actor.events.last_tick = .Some(std.sys.Clock.now()) }
+    id
+}
+
+pub fn Actor.off(mut actor: Actor, id: u64) -> bool {
+    for i in 0..actor.events.listeners.len() {
+        if actor.events.listeners[i].id == id {
+            return (try actor.events.listeners.remove(i)) is .Ok(_)
+        }
+    }
+    false
+}
+
+priv fn emit_event(mut actor: Actor, event: ActorEvent) {
+    for listener in actor.events.listeners {
+        if listener.name == event.name {
+            let callback = listener.callback
+            callback(event, mut actor.event_state)
+        }
+    }
+}
+
+priv fn persist_event(mut actor: Actor, migrating: bool) {
+    let data = std.json.object()
+    data.push("isMigrating", .Bool(migrating))
+    emit_event(mut actor, ActorEvent { name: "persistState", data: data.finish() })
+}
+
+/// A migration or graceful abort already sent the final persistence signal.
+priv fn finish_events(mut actor: Actor, migrating: bool) {
+    if actor.events.finished { return }
+    persist_event(mut actor, migrating)
+    actor.events.finished = true
+    actor.events.listeners = []
+}
+
+/// Call from a work loop. A long pause causes a single notification on the next tick.
+pub fn Actor.tick(mut actor: Actor) needs { std.sys.Clock } fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    let .Some(last) = actor.events.last_tick else { return }
+    let now = std.sys.Clock.now()
+    if !actor.events.finished && now >= last && now - last >= PERSIST_INTERVAL_NS {
+        actor.events.last_tick = .Some(now)
+        persist_event(mut actor, false)
+    }
+}
+
+/// Decode one platform event. Only the SDK can generate persistState.
+pub fn Actor.handle_event(mut actor: Actor, json: str) fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    if actor.events.finished { fail apify_client.ActorError { message: "Event stream finished" } }
+    let event = std.json.decode<ActorEvent>(json) catch {
+        _ => fail apify_client.ActorError { message: "Invalid event JSON" }
+    }
+    if event.name.is_empty() || event.name == "persistState" || !(event.data is .Object { .. } || event.data is .Null) {
+        fail apify_client.ActorError { message: "Invalid platform event" }
+    }
+    emit_event(mut actor, event)
+    if event.name == "migrating" || event.name == "aborting" {
+        finish_events(mut actor, event.name == "migrating")
+    }
+}
