@@ -140,3 +140,78 @@ test "Metamorph waits for a pending child registry and a failed status cannot bl
         }
     }
 }
+
+@timeout(ms: 10000)
+test "Failed reboot keeps listeners and handle usable for retry and rejects aborting runs" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let aborting = fixture_run(port)
+        aborting.handle_event(r#"{"name":"aborting"}"#)?
+        let assert .Err(blocked) = try aborting.reboot()
+        assert blocked.message == "Cannot reboot while aborting"
+        aborting.exit()
+
+        let actor = fixture_run(port)
+        let _ = actor.on("migrating", record_event)?
+        let _ = actor.on("persistState", record_event)?
+        scope {
+            let first = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let failed = try actor.reboot(.Some(50))
+            let _ = first.join()?
+            assert failed is .Err(_)
+            assert actor.initialized() && !actor.is_migrating() && !actor.is_aborting()
+            let _ = actor.on("systemInfo", record_event)?
+            actor.tick()?
+            let second = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let start = std.sys.Clock.now()
+            let ok = try actor.reboot(.Some(25))
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert second.join()?.starts_with("POST /v2/actor-runs/run1/reboot HTTP/1.1")
+            assert ok?.get("id")?.as_str() == .Some("run1")
+            assert elapsed_ms >= 20 && !actor.initialized()
+        }
+        assert actor.event_state.as_str() == .Some("migrating persistState(true) migrating persistState(true) ")
+    }
+}
+
+@timeout(ms: 10000)
+test "Metamorph omits body for null input, supports raw content types and honors post-transition sleep" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let empty_input = fixture_run(port)
+        let raw_bad = StorageRecord { data: b"x".to_vec(), content_type: "text/plain\r\nX: 1" }
+        assert (try empty_input.metamorph("other", .Null, .None, .Some(raw_bad))) is .Err(_)
+        let raw_ok = StorageRecord { data: b"hello".to_vec(), content_type: "text/plain" }
+        assert (try empty_input.metamorph("other", std.json.Value.parse("{}")?, .None, .Some(raw_ok.clone()))) is .Err(_)
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let result = try empty_input.metamorph("other")
+            let request = server.join()?
+            assert result?.get("id")?.as_str() == .Some("run1")
+            assert request.starts_with("POST /v2/actor-runs/run1/metamorph?targetActorId=other HTTP/1.1")
+            assert !std.text.ascii_lower_str(request).contains("content-type:")
+            assert request.ends_with("\r\n\r\n")
+        }
+
+        let raw_actor = fixture_run(port)
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let start = std.sys.Clock.now()
+            let result = try raw_actor.metamorph("owner/next", .Null, .Some("latest"), .Some(raw_ok), .Some(25))
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            let request = server.join()?
+            assert result?.get("id")?.as_str() == .Some("run1")
+            assert request.starts_with("POST /v2/actor-runs/run1/metamorph?targetActorId=owner~next&build=latest HTTP/1.1")
+            assert std.text.ascii_lower_str(request).contains("content-type: text/plain\r\n")
+            assert request.ends_with("\r\n\r\nhello")
+            assert elapsed_ms >= 20 && !raw_actor.initialized()
+        }
+    }
+}

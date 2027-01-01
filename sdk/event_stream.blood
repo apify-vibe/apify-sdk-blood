@@ -1,5 +1,20 @@
 namespace apify_sdk
 
+priv fn event_ws_url() -> str needs { std.sys.Env } {
+    env_non_empty(["ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL"]) ?? ""
+}
+
+priv fn non_retryable_close_code(closed: http.WsClosed) -> Option<u16> {
+    match closed {
+        .Clean(.Status { code, .. }) => {
+            if code == 1002 || code == 1003 || code == 1007 || code == 1008 || code == 1010 {
+                .Some(code)
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
 /// The caller owns the connection. Keep it open between reads to preserve
 /// messages that arrived together and close it when the run ends.
 pub fn Actor.open_events(actor: Actor, config: http.WsDialConfig = http.WsDialConfig {}) -> http.WsConn
@@ -8,7 +23,7 @@ pub fn Actor.open_events(actor: Actor, config: http.WsDialConfig = http.WsDialCo
 {
     ensure_open(actor)?
     if actor.events.finished { fail apify_client.ActorError { message: "Event stream finished" } }
-    let endpoint = std.os.env("ACTOR_EVENTS_WEBSOCKET_URL") ?? ""
+    let endpoint = event_ws_url()
     if endpoint.is_empty() { fail apify_client.ActorError { message: "Missing event URL" } }
     provide { tls.Unaudited } {
         http.WsConn.connect(endpoint, [], .None, config) catch {
@@ -21,6 +36,7 @@ priv enum EventPoll {
     Text(str)
     Idle
     Closed
+    PermanentClose(u16)
     Disconnected
 }
 
@@ -37,7 +53,11 @@ priv fn poll_event(mut actor: Actor, mut socket: http.WsConn, deadline: u64) -> 
             match try socket.next_event(poll_until) {
                 .Ok(.Some(.Message(.Text(text)))) => return .Text(text)
                 .Ok(.Some(.Message(.Binary(_)))) => fail apify_client.ActorError { message: "Expected a text event" }
-                .Ok(.None) | .Ok(.Some(.Closed(_))) => return .Closed
+                .Ok(.Some(.Closed(closed))) => {
+                    if non_retryable_close_code(closed) is .Some(code) { return .PermanentClose(code) }
+                    return .Closed
+                }
+                .Ok(.None) => return .Closed
                 .Ok(_) | .Err(.Transport(.Timeout { .. })) => continue
                 .Err(.Transport(.Network { .. })) | .Err(.Transport(.Short { .. })) => return .Disconnected
                 .Err(_) => fail apify_client.ActorError { message: "Event stream failed" }
@@ -64,7 +84,7 @@ pub fn Actor.read_events(
                 actor.handle_event(text)?
                 count += 1
             }
-            .Closed | .Idle => break
+            .Closed | .PermanentClose(_) | .Idle => break
             .Disconnected => fail apify_client.ActorError { message: "Event stream failed" }
         }
     }
@@ -87,7 +107,7 @@ pub fn Actor.listen_events(
     if timeout_ms == 0 || config.connect_timeout_ms == 0 {
         fail apify_client.ActorError { message: "Missing event timeout" }
     }
-    let endpoint = std.os.env("ACTOR_EVENTS_WEBSOCKET_URL") ?? ""
+    let endpoint = event_ws_url()
     if endpoint.is_empty() { fail apify_client.ActorError { message: "Missing event URL" } }
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     let count: u64 = 0
@@ -106,6 +126,7 @@ pub fn Actor.listen_events(
             match try http.WsConn.connect(endpoint, [], .None, dial) {
                 .Ok(socket) => {
                     defer socket.close(http.WsClose.normal(), 500)
+                    let opened = std.sys.Clock.now()
                     while count < max_events && !actor.events.finished {
                         match poll_event(mut actor, mut socket, deadline)? {
                             .Text(text) => {
@@ -114,7 +135,16 @@ pub fn Actor.listen_events(
                                 count += 1
                             }
                             .Idle => return count
-                            .Closed | .Disconnected => break
+                            .PermanentClose(code) => fail apify_client.ActorError {
+                                message: "Event stream closed with non-retryable code $code"
+                            }
+                            .Closed | .Disconnected => {
+                                let closed_at = std.sys.Clock.now()
+                                if closed_at >= opened && closed_at - opened >= 1_000_000_000 {
+                                    delay = 100_000_000
+                                }
+                                break
+                            }
                         }
                     }
                     if count == max_events || actor.events.finished { return count }

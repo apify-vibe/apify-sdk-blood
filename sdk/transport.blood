@@ -19,15 +19,29 @@ pub fn Actor.set_read_retries(mut actor: Actor, retries: u64) fails { apify_clie
     actor.read_retries = retries
 }
 
-priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
+priv fn sdk_request(
+    actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None,
+) -> http.ClientResponse
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let token = if actor.credential.is_empty() { std.os.env("APIFY_TOKEN") ?? "" } else { actor.credential.clone() }
+    sdk_request_with_token(actor, method, path, body, raw, timeout_ms, token)?
+}
+
+priv fn sdk_request_with_token(
+    actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "",
+) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     let retries = if method == .Get { actor.read_retries } else { 0u64 }
     let attempt = 0u64
     let delay = 250i64
     loop {
-        let response = sdk_request_once(actor, method, path, body, raw)?
+        let response = sdk_request_once_with_token(actor, method, path, body, raw, timeout_ms, token)?
         if attempt >= retries || (response.status != 502 && response.status != 503 && response.status != 504) {
             return response
         }
@@ -39,11 +53,25 @@ priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<s
     }
 }
 
+priv fn sdk_request_once(
+    actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None,
+) -> http.ClientResponse
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let token = if actor.credential.is_empty() { std.os.env("APIFY_TOKEN") ?? "" } else { actor.credential.clone() }
+    sdk_request_once_with_token(actor, method, path, body, raw, timeout_ms, token)?
+}
+
 /// Additional SDK operations that the pinned client doesn't expose yet.
 /// Only a fixed origin receives the platform's credential. Never follow redirects.
 /// Resource code must encode every user-controlled segment before adding it to path.
-priv fn sdk_request_once(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+priv fn sdk_request_once_with_token(
+    actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "",
+) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
@@ -56,15 +84,15 @@ priv fn sdk_request_once(actor: Actor, method: http.Method, path: str, body: Opt
     let origin = if local { "http://127.0.0.1:$port" } else { "https://api.apify.com" }
     let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
     let request = http.ClientRequest.new(method, "$origin/v2/$path")
+    if timeout_ms is .Some(ms) { request = request.with_timeout(http.ClientTimeout { total_ms: ms }) }
     if body is .Some(value) { request = request.with_json(value) }
     if raw is .Some(record) {
         request.headers.set("Content-Type", record.content_type) catch { _ => fail storage_error("Invalid content type") }
         request.body = .Bytes { data: record.data.clone() }
     }
     if !local {
-        let credential = std.os.env("APIFY_TOKEN") ?? ""
-        if credential.is_empty() { fail apify_client.ActorError { message: "Missing platform credentials" } }
-        request = request.with_bearer(credential) catch {
+        if token.is_empty() { fail apify_client.ActorError { message: "Missing platform credentials" } }
+        request = request.with_bearer(token) catch {
             _ => fail apify_client.ActorError { message: "Invalid platform credentials" }
         }
     }

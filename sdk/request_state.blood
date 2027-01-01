@@ -29,8 +29,8 @@ pub fn Actor.init_with_storage() -> Actor
     needs { std.sys.Env, std.sys.Fs } fails { apify_client.ActorError, std.sys.IoError }
 {
     let actor = Actor.init()?
-    let purge = std.text.ascii_lower_str(std.os.env("APIFY_PURGE_ON_START") ?? "true")
-    if !actor.is_at_home() && (purge == "1" || purge == "true") { actor.purge_default_storages()? }
+    let purge = env_non_empty(["APIFY_PURGE_ON_START", "CRAWLEE_PURGE_ON_START"]) ?? "true"
+    if !actor.is_at_home() && env_flag(purge) { actor.purge_default_storages()? }
     actor
 }
 

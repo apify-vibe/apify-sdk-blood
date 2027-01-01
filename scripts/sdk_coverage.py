@@ -9,7 +9,7 @@ import re
 import sys
 
 
-PIN = "9a2f4adbfb0416b271569ce21a73089b6b6adcdc00d91ddca2037893afc01135"
+PIN = "a745275fffaaddb233a1f99666a8a6f1198afcc789656beb8096e7a19f955f5c"
 
 
 def without_comments(source: str) -> str:
@@ -81,8 +81,8 @@ We compared [Apify SDK for JavaScript at {js[:7]}](https://github.com/apify/apif
 - BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
 - Once you load pricing, Actor and Dataset writes reserve the full cost of default dataset items. Use `push_data_with_charging` to submit just the affordable prefix and bill a named event after the write succeeds.
 - A missing spending limit permits charges up to the integer maximum. An explicit zero blocks paid events, as in Python. JavaScript treats zero as unlimited. The SDK supports flat prices to six decimal places and refuses explicit tier-priced charges. A local test event costs one simulated dollar.
-- Use `child_save_pending` after a start. If true, retry `save_child_runs` with the same handle. Retrying an unnamed start could launch another paid run. The SDK uses the current platform credentials for child operations. Read child logs explicitly. Metamorph accepts JSON. After a successful reboot or metamorph request, the SDK closes the handle and returns control to the caller.
-- The SDK expects strict JSON and leaves encrypted input fields untouched. Use `listen_events` for bounded reconnection and `set_read_retries` for transient GET responses in the SDK transport. The proxy access check needs a callback. Select proxy tiers explicitly.
+- Use `child_save_pending` after a start. If true, retry `save_child_runs` with the same handle. Retrying an unnamed start could launch another paid run. The SDK uses the current platform credentials for child operations. Read child logs explicitly. Metamorph accepts omitted, JSON, or raw typed input. After a successful reboot or metamorph request, the SDK closes the handle, sleeps for `APIFY_METAMORPH_AFTER_SLEEP_MILLIS` (or `after_sleep_ms`), and returns control to the caller. A failed reboot keeps the handle and listeners intact.
+- The SDK expects strict JSON and leaves encrypted input fields untouched. Use `listen_events` for bounded reconnection (stopping on permanent close codes) and `set_auto_reboot(false)` with `is_migrating()` to persist `event_state` before rebooting. Use `set_read_retries` for transient GET responses in the SDK transport. The proxy access check needs a callback. Select proxy tiers explicitly.
 - Storage counters track calls per handle. Named dataset views require platform storage. The transport limits response size to 8 MiB. Keep dataset batches below 9 MB and split large reads into smaller pages. Public record URLs are unsigned.
 - Request filters accept glob wildcards and bracketed BLOOD regular expressions. Save a request list position explicitly and restore it against the same source list.
 - The [Scrapy bridge](../integrations/scrapy/bridge.py) runs Python plugins in a Python process. The optional Scrapy suite checks registration, logging, the runner and a request round trip through a compiled BLOOD executable.

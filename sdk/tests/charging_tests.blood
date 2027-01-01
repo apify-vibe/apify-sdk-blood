@@ -1,8 +1,7 @@
 namespace apify_sdk
 
 priv fn fixture_run(port: u16) -> Actor {
-    let client = apify_client.ApifyClient.loopback(port)
-    Actor { client: .Some(client), input_key: "INPUT", directory: "", run_id: "run1" }
+    Actor.loopback(port)
 }
 
 priv fn fixture_prices(price: u64) -> Map<str, u64> {

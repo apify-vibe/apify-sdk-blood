@@ -96,6 +96,7 @@ pub fn Actor.handle_event(mut actor: Actor, json: str) fails { apify_client.Acto
     if event.name.is_empty() || event.name == "persistState" || event.name == "exit" || !(event.data is .Object { .. } || event.data is .Null) {
         fail apify_client.ActorError { message: "Invalid platform event" }
     }
+    if event.name == "cpuInfo" { return }
     if event.name == "statusMessage" {
         let .Some(message) = (event.data.get("message") ?? .Null).as_str() else {
             fail apify_client.ActorError { message: "Missing status message" }
@@ -121,9 +122,29 @@ priv fn apply_platform_events(mut actor: Actor)
         if (try actor.set_status_message(text, terminal)) is .Err(_) { actor.message = .None }
         actor.events.pending_message = .None
     }
-    if actor.events.finished && actor.migrating && actor.is_at_home() {
+    if actor.is_aborting() && actor.is_at_home() {
+        if (try actor.abort_child_runs()) is .Err(_) && actor.children_loaded {
+            actor.child_save_pending = true
+        }
+        if actor.child_save_pending && (try actor.save_child_runs()) is .Err(_) {
+            actor.child_save_pending = true
+        }
+    }
+    if actor.events.finished && actor.migrating && actor.is_at_home() && actor.auto_reboot {
         let _ = actor.reboot()?
     }
+}
+
+/// Disable automatic reboot on platform migration so the caller can persist
+/// `actor.event_state` to storage before calling `actor.reboot()` explicitly.
+pub fn Actor.set_auto_reboot(mut actor: Actor, enabled: bool) fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    actor.auto_reboot = enabled
+}
+
+/// True after a migrating event when auto-reboot is disabled and the handle is still open.
+pub fn Actor.is_migrating(actor: Actor) -> bool {
+    !actor.closed && actor.events.finished && actor.migrating
 }
 
 /// Stop new work on graceful abort. Settle completed work before calling finish.

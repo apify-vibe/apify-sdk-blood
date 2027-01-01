@@ -69,7 +69,7 @@ priv fn inherit_timeout(mut path: str, query: Map<str, str>)
     needs { std.sys.Env, std.sys.Clock } fails { apify_client.ActorError }
 {
     if query.get_cloned_str("timeout") != .Some("inherit") { return }
-    let deadline = std.os.env("ACTOR_TIMEOUT_AT") ?? (std.os.env("APIFY_TIMEOUT_AT") ?? "")
+    let deadline = env_non_empty(["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"]) ?? ""
     if deadline.is_empty() { return }
     let end = std.time.parse_rfc3339(deadline) catch { _ => fail storage_error("Invalid Actor timeout") }
     let remaining = std.time.between(std.sys.Clock.wall(), end).ns
@@ -366,16 +366,16 @@ priv fn run_response(response: http.ClientResponse) -> std.json.Value fails { ap
 }
 
 priv fn stop_linked_child(actor: Actor, id: str) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
-    let response = sdk_request(actor, .Post, "actor-runs/$id/abort?gracefully=true")?
+    let response = sdk_request_with_token(actor, .Post, "actor-runs/$id/abort?gracefully=true", .None, .None, .None, actor.credential)?
     if response.status == 404 { return "DELETED" }
     child_status(run_response(response)?, id)?
 }
 
 pub fn Actor.abort_child_runs(mut actor: Actor)
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     let failed = false

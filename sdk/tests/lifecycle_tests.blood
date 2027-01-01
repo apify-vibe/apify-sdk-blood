@@ -203,3 +203,188 @@ test "Finishing after migration still stops linked children" {
         }
     }
 }
+
+priv fn stall_once(listener: std.os.Fd, delay_ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buffer = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(peer, mut buffer)
+    std.time.sleep(std.time.millis(delay_ms))
+    true
+}
+
+@timeout(ms: 10000)
+test "Graceful abort immediately stops linked children and persists loaded child state" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.children_loaded = true
+        actor.child_save_pending = true
+        actor.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
+        actor.children.push(ChildRun { run_id: "free", status: "RUNNING", abort_with_parent: false })
+        scope {
+            let server = fork {
+                let abort = serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTED"}}"#)?
+                let save = serve_request(listener, "200 OK", "{}")?
+                [abort, save]
+            }
+            let handled = try actor.process_event(r#"{"name":"aborting"}"#)
+            let seen = server.join()?
+            handled?
+            assert seen[0].starts_with("POST /v2/actor-runs/linked/abort?gracefully=true ")
+            assert seen[1].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
+            assert seen[1].contains("\"status\":\"ABORTED\"")
+            assert actor.is_aborting() && !actor.child_save_pending()
+            assert actor.child_runs()[0].status == "ABORTED" && actor.child_runs()[1].status == "RUNNING"
+            // Linked children are already aborted and saved, so finish sends no extra API calls.
+            assert actor.finish()? == 0
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Finish saves pending child state and still sends terminal status when teardown fails" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ok_actor = Actor.loopback(port)
+        ok_actor.children_loaded = true
+        ok_actor.child_save_pending = true
+        ok_actor.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let server = fork {
+                let abort = serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTED"}}"#)?
+                let save = serve_request(listener, "200 OK", "{}")?
+                let status = serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)?
+                [abort, save, status]
+            }
+            let finished = try ok_actor.finish(0, .Some("saved"))
+            let seen = server.join()?
+            assert finished? == 0 && !ok_actor.child_save_pending()
+            assert seen[0].starts_with("POST /v2/actor-runs/linked/abort?gracefully=true ")
+            assert seen[1].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
+            assert seen[2].starts_with("PUT /v2/actor-runs/run1 ") && seen[2].contains("\"isStatusMessageTerminal\":true")
+        }
+        let failing = Actor.loopback(port)
+        failing.children.push(ChildRun { run_id: "stuck", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let server = fork {
+                let abort = serve_request(listener, "503 Unavailable", "{}")?
+                let status = serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)?
+                [abort, status]
+            }
+            let finished = try failing.finish(0, .Some("still-sent"))
+            let seen = server.join()?
+            assert finished is .Err(_) && !failing.initialized()
+            assert seen[0].starts_with("POST /v2/actor-runs/stuck/abort?gracefully=true ")
+            assert seen[1].starts_with("PUT /v2/actor-runs/run1 ") && seen[1].contains("still-sent")
+            assert failing.status_message() == .Some("still-sent")
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Status messages are best effort on HTTP errors and time out after one second" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let failed = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let result = try actor.set_status_message("transient")
+            assert failed.join()?.starts_with("PUT /v2/actor-runs/run1 ")
+            result?
+            assert actor.status_message() is .None
+            let stalled = fork { stall_once(listener, 1500)? }
+            let start = std.sys.Clock.now()
+            let timed = try actor.set_status_message("slow")
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert stalled.join()?
+            timed?
+            assert elapsed_ms >= 900 && elapsed_ms < 2500
+            assert actor.status_message() is .None
+        }
+        actor.exit()
+    }
+}
+
+@timeout(ms: 10000)
+test "Disabling auto reboot lets callers inspect is_migrating and reboot explicitly" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.set_auto_reboot(false)?
+        let _ = actor.on("persistState", record_event)?
+        actor.process_event(r#"{"name":"migrating"}"#)?
+        assert actor.initialized() && actor.is_migrating() && !actor.is_aborting()
+        assert actor.event_state.as_str() == .Some("persistState(true) ")
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
+            let result = try actor.reboot()
+            assert server.join()?.starts_with("POST /v2/actor-runs/run1/reboot ")
+            assert result?.get("id")?.as_str() == .Some("run1")
+        }
+        assert !actor.initialized() && !actor.is_migrating()
+        assert actor.event_state.as_str() == .Some("persistState(true) ")
+    }
+}
+
+test "Empty environment variables fall back to defaults and aliases, and fail accepts an empty message" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sim.Env.set_var("APIFY_IS_AT_HOME", "")
+        std.sim.Env.set_var("ACTOR_INPUT_KEY", "")
+        std.sim.Env.set_var("CRAWLEE_INPUT_KEY", "cli_in")
+        std.sim.Env.set_var("APIFY_LOCAL_STORAGE_DIR", "")
+        std.sim.Env.set_var("CRAWLEE_STORAGE_DIR", "crawlee_store")
+        std.sim.Env.set_var("APIFY_PERSIST_STATE_INTERVAL_MILLIS", "")
+        std.sim.Env.set_var("APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "")
+        std.sim.Env.set_var("APIFY_AUTO_MEMOIZE_CHILD_RUNS", "TRUE")
+        std.sim.Env.set_var("APIFY_PURGE_ON_START", "")
+        std.sim.Env.set_var("CRAWLEE_PURGE_ON_START", "FALSE")
+        std.sim.Env.set_var("ACTOR_WEB_SERVER_PORT", "")
+        std.sim.Env.set_var("APIFY_CONTAINER_PORT", "9090")
+        std.sim.Env.set_var("APIFY_API_BASE_URL", "https://api.apify.com")
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "proxy.apify.com")
+        std.sim.Env.set_var("APIFY_ACTOR_EVENTS_WS_URL", "wss://events.test/ws")
+        let dataset = "crawlee_store/datasets/default"
+        std.sys.Fs.make_dir_all(dataset)?
+        std.sys.Fs.write_atomic("$dataset/000000001.json", "{}")?
+        let actor = Actor.init_with_storage()?
+        assert !actor.is_at_home() && actor.directory == "crawlee_store" && actor.input_key == "cli_in"
+        assert actor.auto_memoize && actor.metamorph_after_sleep_ms == 0
+        assert std.sys.Fs.exists("$dataset/000000001.json")?
+        assert Actor.standby_port()? == .Some(9090)
+        let vars = Actor.get_env()
+        assert vars.get_cloned_str("APIFY_API_BASE_URL") == .Some("https://api.apify.com")
+        assert vars.get_cloned_str("APIFY_PROXY_HOSTNAME") == .Some("proxy.apify.com")
+        assert vars.get_cloned_str("APIFY_ACTOR_EVENTS_WS_URL") == .Some("wss://events.test/ws")
+        assert actor.fail()? == 1 && actor.status_message() is .None
+
+        std.sim.Env.set_var("APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "not-a-number")
+        assert (try Actor.init()) is .Err(_)
+        std.sim.Env.set_var("APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "")
+        std.sim.Env.set_var("APIFY_IS_AT_HOME", "TRUE")
+        std.sim.Env.set_var("ACTOR_RUN_ID", "")
+        std.sim.Env.set_var("APIFY_ACTOR_RUN_ID", "legacy_run")
+        std.sim.Env.set_var("ACTOR_DEFAULT_DATASET_ID", "ds1")
+        std.sim.Env.set_var("ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "kv1")
+        std.sim.Env.set_var("ACTOR_DEFAULT_REQUEST_QUEUE_ID", "rq1")
+        std.sim.Env.set_var("APIFY_TOKEN", "fixture-token")
+        let platform = Actor.init()?
+        assert platform.is_at_home() && platform.run_id == "legacy_run" && platform.metamorph_after_sleep_ms == 300_000
+        platform.exit()
+        assert platform.credential.is_empty()
+        std.sim.Env.set_var("APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "0")
+        let fast = Actor.init()?
+        assert fast.metamorph_after_sleep_ms == 0
+        fast.exit()
+    }
+}

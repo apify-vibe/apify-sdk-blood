@@ -8,38 +8,82 @@ priv fn ensure_run(actor: Actor) fails { apify_client.ActorError } {
     let _ = apify_client.storage_segment(actor.run_id)?
 }
 
+priv fn metamorph_target(target_actor_id: str) -> str fails { apify_client.ActorError } {
+    let parts = target_actor_id.replace("/", "~").split("~")
+    if parts.len() == 1 { return apify_client.storage_segment(target_actor_id)? }
+    if parts.len() != 2 { fail apify_client.ActorError { message: "Invalid target Actor ID" } }
+    let owner = parts[0]
+    if !target_actor_id.starts_with("~") { let _ = apify_client.storage_segment(owner.replace(".", ""))? }
+    let name = apify_client.storage_segment(parts[1])?
+    "$owner~$name"
+}
+
+priv fn checked_transition_sleep(actor: Actor, after_sleep_ms: Option<u64>) -> u64 fails { apify_client.ActorError } {
+    let ms = after_sleep_ms ?? actor.metamorph_after_sleep_ms
+    if ms > i64.MAX.to_u64() / 1_000_000 { fail apify_client.ActorError { message: "Invalid metamorph sleep interval" } }
+    ms
+}
+
+priv fn sleep_after_transition(ms: u64) needs { std.sys.Clock } {
+    if ms > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() }) }
+}
+
 /// Signal persistence before handing the run to another Actor. On success
-/// this handle becomes unusable. The caller should return from main.
+/// this handle becomes unusable. Omit `input` (or pass `.Null`) to send no body,
+/// or supply `raw_input` for non-JSON content types.
 pub fn Actor.metamorph(
-    mut actor: Actor, target_actor_id: str, input: std.json.Value, build: Option<str> = .None,
+    mut actor: Actor, target_actor_id: str, input: std.json.Value = .Null,
+    build: Option<str> = .None, raw_input: Option<StorageRecord> = .None,
+    after_sleep_ms: Option<u64> = .None,
 ) -> std.json.Value
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
     if actor.events.finished { fail apify_client.ActorError { message: "Cannot metamorph after event shutdown" } }
-    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    let sleep_ms = checked_transition_sleep(actor, after_sleep_ms)?
+    if raw_input is .Some(record) {
+        if !input.is_null() { fail storage_error("Expected either raw or JSON input") }
+        if record.content_type.trim().is_empty() || record.content_type.contains("\r") || record.content_type.contains("\n") {
+            fail storage_error("Invalid metamorph input content type")
+        }
+    }
+    let target = metamorph_target(target_actor_id)?
+    let path = "actor-runs/${actor.run_id}/metamorph?targetActorId=$target"
+    if build is .Some(tag) {
+        path.push("&build=")
+        std.url.encode_component(mut path, tag)
+    }
     if actor.child_save_pending { actor.save_child_runs()? }
     persist_event(mut actor, false)
     actor.flush_charging()?
-    let run = client.metamorph(actor.run_id, target_actor_id, input, build)?
+    let body: Option<std.json.Value> = if input.is_null() { .None } else { .Some(input.clone()) }
+    let run = run_response(sdk_request_with_token(actor, .Post, path, body, raw_input, .None, actor.credential)?)?
     close_actor(mut actor)
+    sleep_after_transition(sleep_ms)
     run
 }
 
 /// Request a new container for this run. The API response contains run
-/// details. A transport failure can leave the outcome unknown.
-pub fn Actor.reboot(mut actor: Actor) -> std.json.Value
+/// details. A transport failure leaves the open handle and its listeners usable.
+pub fn Actor.reboot(mut actor: Actor, after_sleep_ms: Option<u64> = .None) -> std.json.Value
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
+    let sleep_ms = checked_transition_sleep(actor, after_sleep_ms)?
+    if actor.is_aborting() { fail apify_client.ActorError { message: "Cannot reboot while aborting" } }
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
-    // Migration or graceful abort may already have sent the final persistence signal.
+    // Emit migration signals without finalizing the registry until the POST succeeds,
+    // so a transient failure leaves the open handle and its listeners intact for retry.
     if actor.child_save_pending { actor.save_child_runs()? }
-    if !actor.events.finished { actor.handle_event(r#"{"name":"migrating"}"#)? }
+    if !actor.events.finished {
+        emit_event(mut actor, ActorEvent { name: "migrating" })
+        persist_event(mut actor, true)
+    }
     actor.flush_charging()?
     let run = client.reboot(actor.run_id)?
     close_actor(mut actor)
+    sleep_after_transition(sleep_ms)
     run
 }

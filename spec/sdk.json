@@ -192,6 +192,11 @@
     ["-","call(content_type)","Actor.call","child_options"],
     ["-","start(content_type)","Actor.start","child_options"],
     ["-","call_task(content_type)","Actor.call_task","child_options"],
-    ["-","start_task(content_type)","Actor.start_task","child_options"]
+    ["-","start_task(content_type)","Actor.start_task","child_options"],
+    ["gracefulShutdown (auto-reboot control)","migrating (manual reboot)","Actor.set_auto_reboot","lifecycle"],
+    ["migrating state","migrating state","Actor.is_migrating","lifecycle"],
+    ["metamorph(contentType)","metamorph(content_type)","Actor.metamorph","run"],
+    ["metamorphAfterSleepMillis","metamorph_after_sleep","Actor.reboot","run"],
+    ["PlatformEventManager close codes","ApifyEventManager close codes","Actor.listen_events","event_stream"]
   ]
 }

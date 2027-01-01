@@ -2,7 +2,7 @@ namespace apify_sdk
 
 /// Platform web server port, including the legacy standby name. In batch mode it is absent.
 pub fn Actor.standby_port() -> Option<u16> needs { std.sys.Env } fails { apify_client.ActorError } {
-    let raw = std.os.env("ACTOR_WEB_SERVER_PORT") ?? (std.os.env("ACTOR_STANDBY_PORT") ?? "")
+    let raw = env_non_empty(["ACTOR_WEB_SERVER_PORT", "ACTOR_STANDBY_PORT", "APIFY_CONTAINER_PORT"]) ?? ""
     if raw.is_empty() { return .None }
     let port = std.num.parse_u64(raw) ?? 0
     if port == 0 || port > 65535 { fail apify_client.ActorError { message: "Invalid Actor web server port" } }

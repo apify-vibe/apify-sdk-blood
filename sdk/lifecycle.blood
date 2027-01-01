@@ -17,7 +17,12 @@ pub fn Actor.get_env() -> Map<str, str> needs { std.sys.Env } {
                 "ACTOR_WEB_SERVER_PORT", "ACTOR_STANDBY_PORT", "ACTOR_WEB_SERVER_URL", "ACTOR_STANDBY_URL",
                 "ACTOR_STARTED_AT", "ACTOR_TIMEOUT_AT", "ACTOR_PERMISSION_LEVEL", "ACTOR_MAX_PAID_DATASET_ITEMS",
                 "ACTOR_MAX_TOTAL_CHARGE_USD", "ACTOR_TEST_PAY_PER_EVENT", "ACTOR_STORAGES_JSON",
+                "ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL",
                 "APIFY_USER_ID", "APIFY_USER_IS_PAYING", "APIFY_LOCAL_STORAGE_DIR", "APIFY_IS_AT_HOME",
+                "APIFY_API_BASE_URL", "APIFY_API_PUBLIC_BASE_URL", "APIFY_WORKFLOW_KEY",
+                "APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "APIFY_AUTO_MEMOIZE_CHILD_RUNS",
+                "APIFY_PROXY_HOSTNAME", "APIFY_PROXY_PORT", "APIFY_PROXY_STATUS_URL",
+                "APIFY_ACTOR_PRICING_INFO", "APIFY_CHARGED_ACTOR_EVENT_COUNTS",
                 "APIFY_LOG_LEVEL", "APIFY_LOG_FORMAT", "APIFY_META_ORIGIN", "APIFY_DEDICATED_CPUS",
                 "APIFY_HEADLESS", "APIFY_DEFAULT_BROWSER_PATH", "APIFY_PERSIST_STATE_INTERVAL_MILLIS",
                 "APIFY_SYSTEM_INFO_INTERVAL_MILLIS", "APIFY_PURGE_ON_START", "APIFY_PERSIST_STORAGE"] {
@@ -61,24 +66,31 @@ pub fn ActorContext.get_default_instance(mut context: ActorContext, operation: f
     operation(mut context.current)
 }
 
+/// Platform status delivery is bounded to one second and best effort so transient
+/// API failures never crash the Actor. `status_message()` reflects delivered text.
 pub fn Actor.set_status_message(mut actor: Actor, message: str, terminal: bool = false)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
-    if actor.client is .Some(client) {
+    if actor.client is .Some(_) {
         ensure_run(actor)?
         let update = std.json.object()
         update.push("statusMessage", .Str(message.clone()))
         update.push("isStatusMessageTerminal", .Bool(terminal))
-        let _ = client.run(actor.run_id).update(update.finish())?
+        let delivered = match try sdk_request_with_token(actor, .Put, "actor-runs/${actor.run_id}", .Some(update.finish()), .None, .Some(1_000), actor.credential) {
+            .Ok(response) => response.is_ok()
+            .Err(_) => false
+        }
+        actor.message = if delivered { .Some(message.clone()) } else { .None }
+        return
     }
     actor.message = .Some(message.clone())
 }
 
 /// The application owns the process. Return this code from its entry point.
 pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     if actor.closed { return actor.final_code }
@@ -87,20 +99,26 @@ pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None
     let charges = try actor.teardown_charging()
     // A successful reboot already closed this handle. Explicit finish is terminal
     // even when a migration notice arrived while the last work was completing.
-    actor.abort_child_runs()?
-    charges?
-    // Terminal text is best effort. A failed status update must preserve the application's exit code.
+    let children = try actor.abort_child_runs()
+    let saved = if actor.child_save_pending {
+        try actor.save_child_runs()
+    } else { Result<(), apify_client.ActorError>.Ok(()) }
+    // Terminal text is best effort and runs even if another teardown step failed.
     if message is .Some(text) && (try actor.set_status_message(text, true)) is .Err(_) {
         actor.message = .None
     }
+    children?
+    saved?
+    charges?
     code
 }
 
-pub fn Actor.fail(mut actor: Actor, message: str, code: u8 = 1) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+pub fn Actor.fail(mut actor: Actor, message: str = "", code: u8 = 1) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
-    actor.finish(std.num.max(code, 1u8), .Some(message.clone()))?
+    let status: Option<str> = if message.is_empty() { .None } else { .Some(message.clone()) }
+    actor.finish(std.num.max(code, 1u8), status)?
 }
 
 /// Load platform state before starting work. Local Actors need no network.

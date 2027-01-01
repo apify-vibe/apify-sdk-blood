@@ -45,6 +45,8 @@ test "events reject malformed messages and reserve the virtual persistence event
         for bad in ["{", "{}", r#"{"name":"persistState"}"#, r#"{"name":"aborting","data":"bad"}"#] {
             assert (try actor.handle_event(bad)) is .Err(_)
         }
+        actor.handle_event(r#"{"name":"cpuInfo","data":{"usedCpu":42}}"#)?
+        assert actor.event_state is .Null
         actor.handle_event(r#"{"name":"aborting"}"#)?
         assert (try actor.handle_event(r#"{"name":"aborting"}"#)) is .Err(_)
         actor.exit()

@@ -5,6 +5,7 @@ pub struct Actor {
     priv client: Option<apify_client.ApifyClient>
     priv directory: str
     priv input_key: str
+    priv credential: str = ""
     priv read_retries: u64 = 0
     priv closed: bool = false
     priv run_id: str = ""
@@ -16,6 +17,8 @@ pub struct Actor {
     priv auto_memoize: bool = false
     priv child_limit: u64 = 0
     priv migrating: bool = false
+    priv auto_reboot: bool = true
+    priv metamorph_after_sleep_ms: u64 = 0
     priv final_code: u8 = 0
     priv message: Option<str> = .None
     priv billing: ChargeBudget = ChargeBudget {}
@@ -25,30 +28,53 @@ pub struct Actor {
     pub event_state: std.json.Value = .Null
 }
 
+/// Treat empty environment variables as unset before applying defaults or aliases.
+priv fn env_non_empty(keys: [str]) -> Option<str> needs { std.sys.Env } {
+    for key in keys {
+        if (try std.os.env(key)) is .Ok(value) && !value.is_empty() { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn env_flag(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    lower == "1" || lower == "true"
+}
+
 pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorError } {
-    let home = std.os.env("APIFY_IS_AT_HOME") ?? "0"
+    let home = env_non_empty(["APIFY_IS_AT_HOME"]) ?? "0"
     // apify run --input sets ACTOR_INPUT_KEY to __CLI_INPUT.
-    let key = std.os.env("ACTOR_INPUT_KEY") ?? (std.os.env("APIFY_INPUT_KEY") ?? "INPUT")
-    let directory = std.os.env("APIFY_LOCAL_STORAGE_DIR") ?? "storage"
+    let key = env_non_empty(["ACTOR_INPUT_KEY", "APIFY_INPUT_KEY", "CRAWLEE_INPUT_KEY"]) ?? "INPUT"
+    let directory = env_non_empty(["APIFY_LOCAL_STORAGE_DIR", "CRAWLEE_STORAGE_DIR"]) ?? "storage"
     let actor = init_actor(home, directory, key)?
-    let simulate = std.os.env("ACTOR_TEST_PAY_PER_EVENT") ?? "false"
-    if simulate == "true" || simulate == "1" {
+    let simulate = env_non_empty(["ACTOR_TEST_PAY_PER_EVENT"]) ?? "false"
+    if env_flag(simulate) {
         if actor.is_at_home() { fail apify_client.ActorError { message: "Test charging requires local storage" } }
-        let cap = std.os.env("ACTOR_MAX_TOTAL_CHARGE_USD") ?? ""
+        let cap = env_non_empty(["ACTOR_MAX_TOTAL_CHARGE_USD"]) ?? ""
         let maximum = if cap.is_empty() { u64.MAX } else {
             let .Ok(amount) = try std.json.Value.parse(cap) else { fail storage_error("Invalid local test budget") }
             usd_to_micros(amount, true)?
         }
         actor.billing = ChargeBudget { configured: true, test_mode: true, maximum, remaining: maximum }
     }
-    let memoize = std.os.env("APIFY_AUTO_MEMOIZE_CHILD_RUNS") ?? "false"
-    actor.auto_memoize = memoize == "1" || memoize == "true"
-    if (try std.os.env("APIFY_PERSIST_STATE_INTERVAL_MILLIS")) is .Ok(raw) {
+    let memoize = env_non_empty(["APIFY_AUTO_MEMOIZE_CHILD_RUNS"]) ?? "false"
+    actor.auto_memoize = env_flag(memoize)
+    if env_non_empty(["APIFY_PERSIST_STATE_INTERVAL_MILLIS"]) is .Some(raw) {
         let interval = std.num.parse_u64(raw) ?? 0
         if interval == 0 || interval > u64.MAX / 1_000_000 {
             fail apify_client.ActorError { message: "Invalid persistence interval" }
         }
         actor.events.interval_ns = interval * 1_000_000
+    }
+    actor.metamorph_after_sleep_ms = if actor.is_at_home() { 300_000 } else { 0 }
+    if env_non_empty(["APIFY_METAMORPH_AFTER_SLEEP_MILLIS"]) is .Some(raw) {
+        let sleep_ms = std.num.parse_u64(raw) catch {
+            _ => fail apify_client.ActorError { message: "Invalid metamorph sleep interval" }
+        }
+        if sleep_ms > i64.MAX.to_u64() / 1_000_000 {
+            fail apify_client.ActorError { message: "Invalid metamorph sleep interval" }
+        }
+        actor.metamorph_after_sleep_ms = sleep_ms
     }
     actor
 }
@@ -57,11 +83,13 @@ priv fn init_actor(home: str, directory: str, key: str) -> Actor
     needs { std.sys.Env } fails { apify_client.ActorError }
 {
     let input_key = apify_client.storage_segment(key)?
-    if home == "1" || home == "true" {
-        let run_id = std.os.env("ACTOR_RUN_ID") ?? ""
-        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key, run_id }
+    let lower = std.text.ascii_lower_str(home)
+    if lower == "1" || lower == "true" {
+        let run_id = env_non_empty(["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID", "APIFY_ACT_RUN_ID"]) ?? ""
+        let credential = std.os.env("APIFY_TOKEN") ?? ""
+        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key, credential, run_id }
     }
-    if home != "0" && home != "false" { fail apify_client.ActorError { message: "Invalid APIFY_IS_AT_HOME" } }
+    if lower != "0" && lower != "false" { fail apify_client.ActorError { message: "Invalid APIFY_IS_AT_HOME" } }
     if directory.is_empty() { fail apify_client.ActorError { message: "Missing local storage directory" } }
     Actor { client: .None, directory: directory.clone(), input_key }
 }
@@ -109,5 +137,6 @@ pub fn Actor.exit(mut actor: Actor) {
 priv fn close_actor(mut actor: Actor) {
     actor.closed = true
     actor.client = .None
+    actor.credential = ""
     actor.events.listeners = []
 }
