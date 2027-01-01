@@ -2,7 +2,7 @@
 
 We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify-sdk-js/tree/55382e5c967571b7c54612775dca08a6ff13d9f7/src) and [Apify SDK for Python at 523d6b0](https://github.com/apify/apify-sdk-python/tree/523d6b03de103d517dd9a93d12bbd29031daa8dd/src/apify). The [pinned inventory](../spec/sdk.json) groups overloads, static and instance forms, type exports and options with their operations. It covers the Actor API, supporting services, storage operations and optional request integrations.
 
-**147 of 147 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
+**153 of 153 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
 
 - BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
 - Use push_data_with_charging for automatic per-item tracking. The immutable push_data path writes without updating the in-memory counters. Restore flat pay-per-event prices, a finite budget and counts with load_charging, or supply prices and the remaining budget in millionths of a dollar. The manager returns a snapshot.
@@ -159,3 +159,9 @@ We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify
 | - | scrapy.ActorDatasetPushPipeline | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
 | - | scrapy.ApifyCacheStorage | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
 | - | scrapy.ApifyGracefulStopExtension | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| KeyValueStore.entries | - | `KeyValueStore.entries` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| KeyValueStore.[asyncIterator] | - | `KeyValueStore.entries` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| KeyValueStore.keys | - | `KeyValueStore.keys` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| KeyValueStore.values | - | `KeyValueStore.values` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| KeyValueStore.purge | KeyValueStore.purge | `KeyValueStore.purge` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| KeyValueStore.getAutoSavedValue | - | `KeyValueStore.get_auto_saved_value` | done | [store_more](../sdk/tests/store_more_tests.blood) |

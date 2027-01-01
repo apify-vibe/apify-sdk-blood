@@ -124,10 +124,7 @@ pub fn Actor.use_state(actor: Actor, key: str, initial: std.json.Value, update: 
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
-    let value = actor.get_value(key)? ?? initial.clone()
-    update(mut value)
-    actor.set_value(key, value)?
-    value
+    actor.open_key_value_store()?.get_auto_saved_value(actor, key, initial, update)?
 }
 
 pub struct StorageRecord {

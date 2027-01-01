@@ -148,6 +148,12 @@
     ["-","scrapy.ApifyHttpProxyMiddleware","bridge.settings","scrapy"],
     ["-","scrapy.ActorDatasetPushPipeline","bridge.settings","scrapy"],
     ["-","scrapy.ApifyCacheStorage","bridge.settings","scrapy"],
-    ["-","scrapy.ApifyGracefulStopExtension","bridge.settings","scrapy"]
+    ["-","scrapy.ApifyGracefulStopExtension","bridge.settings","scrapy"],
+    ["KeyValueStore.entries","-","KeyValueStore.entries","store_more"],
+    ["KeyValueStore.[asyncIterator]","-","KeyValueStore.entries","store_more"],
+    ["KeyValueStore.keys","-","KeyValueStore.keys","store_more"],
+    ["KeyValueStore.values","-","KeyValueStore.values","store_more"],
+    ["KeyValueStore.purge","KeyValueStore.purge","KeyValueStore.purge","store_more"],
+    ["KeyValueStore.getAutoSavedValue","-","KeyValueStore.get_auto_saved_value","store_more"]
   ]
 }

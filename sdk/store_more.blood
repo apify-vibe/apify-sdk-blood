@@ -1,0 +1,45 @@
+namespace apify_sdk
+
+/// Iterate a snapshot of the key list. Other writers can delete a record between the list and the GET.
+pub fn KeyValueStore.entries(store: KeyValueStore, actor: Actor, visit: (str, StorageRecord) -> ())
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for key in store.list_keys(actor)? {
+        if store.get_record(actor, key)? is .Some(record) { visit(key, record) }
+    }
+}
+
+pub fn KeyValueStore.values(store: KeyValueStore, actor: Actor, visit: (StorageRecord) -> ())
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    store.entries(actor) { _, value => visit(value) }?
+}
+
+pub fn KeyValueStore.keys(store: KeyValueStore, actor: Actor, visit: (str) -> ())
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for key in store.list_keys(actor)? { visit(key) }
+}
+
+/// Clear a local store without deleting it. A failure may leave it partially cleared.
+pub fn KeyValueStore.purge(store: KeyValueStore, actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if actor.is_at_home() { fail storage_error("Platform stores do not support purge") }
+    for key in store.list_keys(actor)? { store.delete(actor, key)? }
+}
+
+pub fn KeyValueStore.get_auto_saved_value(store: KeyValueStore, actor: Actor, key: str, initial: std.json.Value,
+    update: (mut std.json.Value) -> ()) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let value = store.get_value(actor, key)? ?? initial.clone()
+    update(mut value)
+    store.set_value(actor, key, value)?
+    value
+}

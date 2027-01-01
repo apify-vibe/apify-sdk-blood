@@ -1,0 +1,30 @@
+namespace apify_sdk
+
+test "named store iterators preserve keys, bytes and content types across purge and restart" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let store = actor.open_key_value_store("records")?
+        let value = store.get_auto_saved_value(actor, "state", .Bool(false)) { item => item = .Bool(true) }?
+        assert value == .Bool(true)
+        assert store.get_value(Actor.init()?, "state")? == .Some(.Bool(true))
+        store.set_record(actor, "bytes", StorageRecord { data: [0, 255], content_type: "application/octet-stream" })?
+        let names: Vec<str> = []
+        store.keys(actor) { key => names.push(key.clone()) }?
+        assert names == ["bytes", "state"]
+        let types: Vec<str> = []
+        store.values(actor) { record => types.push(record.content_type.clone()) }?
+        assert types == ["application/octet-stream", "application/json"]
+        let size: u64 = 0
+        store.entries(actor) { key, record => if key == "bytes" { size = record.data.len() } }?
+        assert size == 2
+        actor.set_value("unrelated", .Bool(true))?
+        let denied: Option<()> = try store.purge(Actor.loopback(1))
+        assert denied is .None
+        store.purge(actor)?
+        assert store.list_keys(actor)?.is_empty()
+        assert actor.get_value("unrelated")? == .Some(.Bool(true))
+        store.set_value(actor, "fresh", .Bool(true))?
+        assert store.list_keys(actor)? == ["fresh"]
+    }
+}

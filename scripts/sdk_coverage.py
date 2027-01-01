@@ -9,7 +9,7 @@ import re
 import sys
 
 
-PIN = "f9f8d341589b95f8a358d7fdaed3860e821fea4ec683646fd062925f5a22d3d6"
+PIN = "bca49d86e36dcc5e6fd2fcce227a73197ac4b3a85e79a3bd976c995b3ef80f3c"
 
 
 def without_comments(source: str) -> str:
