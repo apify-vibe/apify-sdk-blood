@@ -37,7 +37,7 @@ pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorErr
         let cap = std.os.env("ACTOR_MAX_TOTAL_CHARGE_USD") ?? ""
         let maximum = if cap.is_empty() { u64.MAX } else {
             let .Ok(amount) = try std.json.Value.parse(cap) else { fail storage_error("Invalid local test budget") }
-            usd_to_micros(amount)?
+            usd_to_micros(amount, true)?
         }
         actor.billing = ChargeBudget { configured: true, test_mode: true, maximum, remaining: maximum }
     }

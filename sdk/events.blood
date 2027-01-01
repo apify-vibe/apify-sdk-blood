@@ -117,7 +117,8 @@ priv fn apply_platform_events(mut actor: Actor)
     if actor.events.pending_message is .Some(message) {
         let text = message.clone()
         let terminal = actor.events.terminal
-        actor.set_status_message(text, terminal)?
+        // Status delivery is best effort. Never block a pending migration.
+        if (try actor.set_status_message(text, terminal)) is .Err(_) { actor.message = .None }
         actor.events.pending_message = .None
     }
     if actor.events.finished && actor.migrating && actor.is_at_home() {

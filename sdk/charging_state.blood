@@ -3,13 +3,18 @@ namespace apify_sdk
 priv const STATE_KEY: str = "APIFY_ACTOR_CHARGING_STATE"
 
 /// Refuse unrepresentable USD prices rather than round them down.
-priv fn usd_to_micros(value: std.json.Value) -> u64 fails { apify_client.ActorError } {
+priv fn usd_to_micros(value: std.json.Value, budget_limit: bool = false) -> u64 fails { apify_client.ActorError } {
     let bad = apify_client.ActorError { message: "Expected a nonnegative microdollar amount" }
     if !value.is_number() { fail bad.clone() }
     let parts = value.encode().split(".")
     let whole = std.num.parse_u64(parts[0]) catch { _ => fail bad.clone() }
     let fraction = if parts.len() == 1 { "" } else { parts[1].clone() }
-    if fraction.len() > 6 { fail bad.clone() }
+    if fraction.len() > 6 {
+        // Only a cap may lose precision. Check the entire fraction before
+        // truncation so an exponent cannot silently increase the limit.
+        if !budget_limit || fraction.contains("e") || fraction.contains("E") { fail bad.clone() }
+        fraction = fraction[0..6].clone()
+    }
     while fraction.len() < 6 { fraction.push("0") }
     let micro = std.num.parse_u64(fraction) catch { _ => fail bad.clone() }
     if whole > (u64.MAX - micro) / 1_000_000 { fail bad.clone() }
@@ -52,7 +57,7 @@ pub fn Actor.restore_charging(mut actor: Actor, run: std.json.Value, saved: std.
     let options = run.get("options") ?? .Null
     let cap = options.get("maxTotalChargeUsd") ?? .Null
     // Match Python: absent means uncapped. An explicit zero never grants spending.
-    let maximum = if cap.is_null() { u64.MAX } else { usd_to_micros(cap)? }
+    let maximum = if cap.is_null() { u64.MAX } else { usd_to_micros(cap, true)? }
     let pricing_per_event = pricing.get("pricingPerEvent") ?? .Null
     let events = pricing_per_event.get("actorChargeEvents") ?? std.json.object().finish()
     let .Object { keys, values } = events else { fail apify_client.ActorError { message: "Missing run event prices" } }

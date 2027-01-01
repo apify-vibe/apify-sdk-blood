@@ -109,3 +109,34 @@ test "run transition errors reach the caller without closing the handle" {
         actor.exit()
     }
 }
+
+@timeout(ms: 10000)
+test "Metamorph waits for a pending child registry and a failed status cannot block migration" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.children_loaded = true
+        actor.child_save_pending = true
+        actor.children.push(ChildRun { run_id: "paid", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let result = try actor.metamorph("other", .Null)
+            assert down.join()?.starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
+            assert result is .Err(_) && actor.child_save_pending() && actor.initialized()
+            actor.handle_event(r#"{"name":"statusMessage","data":{"message":"moving"}}"#)?
+            let server = fork {
+                let status = serve_request(listener, "503 Unavailable", "{}")?
+                let saved = serve_request(listener, "200 OK", "{}")?
+                let reboot = serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)?
+                [status, saved, reboot]
+            }
+            let moved = try actor.process_event(r#"{"name":"migrating"}"#)
+            let seen = server.join()?
+            moved?
+            assert seen[0].contains("moving") && seen[1].contains("run:paid")
+            assert seen[2].starts_with("POST /v2/actor-runs/run1/reboot ") && !actor.initialized()
+        }
+    }
+}

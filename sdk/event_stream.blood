@@ -97,7 +97,10 @@ pub fn Actor.listen_events(
         loop {
             actor.tick()?
             let now = std.sys.Clock.now()
-            if now >= deadline { fail apify_client.ActorError { message: "Event connection timed out" } }
+            if now >= deadline {
+                if count > 0 { return count }
+                fail apify_client.ActorError { message: "Event connection timed out" }
+            }
             let remaining = 1 + (deadline - now - 1) / 1_000_000
             let dial = http.WsDialConfig { connect_timeout_ms: std.num.min(remaining, config.connect_timeout_ms), ..config }
             match try http.WsConn.connect(endpoint, [], .None, dial) {
@@ -123,6 +126,7 @@ pub fn Actor.listen_events(
             if retries >= max_reconnects { fail apify_client.ActorError { message: "Event reconnect limit reached" } }
             let before = std.sys.Clock.now()
             if before >= deadline || delay >= deadline - before {
+                if count > 0 { return count }
                 fail apify_client.ActorError { message: "Event connection timed out" }
             }
             std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })

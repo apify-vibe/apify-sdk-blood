@@ -114,3 +114,12 @@ test "Local charges can simulate the budget and ordinary writes need no pricing 
         assert simulated.total_charged() == 2_000_000 && local_rows(simulated, "default")?.len() == 2
     }
 }
+
+test "Decimal caps round down to whole microdollars without discounting prices" {
+    let actor = Actor.loopback(1)
+    actor.restore_charging(std.json.Value.parse(r#"{"options":{"maxTotalChargeUsd":0.30000000000000004},"pricingInfo":{"pricingModel":"PAY_PER_EVENT","pricingPerEvent":{"actorChargeEvents":{"paid":{"eventPriceUsd":0.1}}}}}"#)?)?
+    assert actor.max_total_charge() == 300000 && actor.chargeable_within_limit("paid")? == 3
+    assert usd_to_micros(std.json.Value.parse("0.00000099")?, true)? == 0
+    assert (try usd_to_micros(std.json.Value.parse("0.00000099")?)) is .Err(_)
+    assert (try usd_to_micros(std.json.Value.parse("1.23456789e-5")?, true)) is .Err(_)
+}

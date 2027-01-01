@@ -19,6 +19,7 @@ pub fn Actor.metamorph(
     ensure_run(actor)?
     if actor.events.finished { fail apify_client.ActorError { message: "Cannot metamorph after event shutdown" } }
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
+    if actor.child_save_pending { actor.save_child_runs()? }
     persist_event(mut actor, false)
     actor.flush_charging()?
     let run = client.metamorph(actor.run_id, target_actor_id, input, build)?
