@@ -5,7 +5,7 @@ priv struct Input {
     text: str
 }
 
-priv fn run(actor: apify_sdk.Actor) -> u8
+priv fn run(mut actor: apify_sdk.Actor) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
 {
     let .Ok(raw) = try actor.get_input() else {
@@ -47,7 +47,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("Invalid Actor environment")
             return 1
         }
-        let status = run(actor)
+        let status = run(mut actor)
         actor.exit()
         if status == 0 { std.sys.Stdio.write_out("Saved line metrics to the dataset\n")? }
         status

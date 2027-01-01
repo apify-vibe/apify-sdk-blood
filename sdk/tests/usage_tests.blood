@@ -7,8 +7,8 @@ test "per-handle snapshots count storage calls, not items or validation failures
         let dataset = actor.open_dataset()?
         let before = dataset.stats()
         let rows = std.json.Value.parse(r#"[{"i":1},{"i":2}]"#)?
-        dataset.push_data(actor, rows)?
-        let invalid: Option<()> = try dataset.push_data(actor, .Bool(false))
+        dataset.push_data(mut actor, rows)?
+        let invalid: Option<()> = try dataset.push_data(mut actor, .Bool(false))
         assert invalid is .None
         assert dataset.values(actor)?.len() == 2
         assert dataset.stats() == DatasetStats { read_count: 1, write_count: 1 }
@@ -57,5 +57,77 @@ test "platform counters include each list page and failed backend attempts" {
             assert denied is .None
         }
         assert store.stats() == KeyValueStoreStats { read_count: 0, write_count: 1, delete_count: 0, list_count: 2 }
+    }
+}
+
+@timeout(ms: 10000)
+test "default dataset handles and Actor pushes reserve the same budget before any explicit charges" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let prices = fixture_prices(3)
+        prices.insert(DEFAULT_DATASET_EVENT.clone(), 3)
+        actor.configure_charging(10, move prices)?
+        let row = std.json.Value.parse(r#"{"n":1}"#)?
+        let batch = std.json.Value.parse(r#"[{"n":1},{"n":2}]"#)?
+        let dataset = actor.open_dataset_by_id("ds")?
+        let named = actor.open_dataset_by_id("other")?
+        scope {
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let pushed = try actor.push_data(row)
+            let request = server.join()?
+            pushed?
+            assert request.starts_with("POST /v2/datasets/ds/items ")
+            assert actor.total_charged() == 3 && actor.remaining_microusd() == 7
+        }
+        scope {
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let pushed: Option<()> = try dataset.push_data(mut actor, batch)
+            let request = server.join()?
+            assert pushed is .Some(_)
+            assert request.starts_with("POST /v2/datasets/ds/items ") && request.ends_with(batch.encode())
+        }
+        assert actor.get_charged_event_count(DEFAULT_DATASET_EVENT) == 3
+        assert actor.total_charged() == 9 && actor.remaining_microusd() == 1
+        assert actor.charge("page", 3, "after-push")?.charged_count == 0
+        assert (try actor.push_data(row)) is .Err(_)
+        let rejected: Option<()> = try dataset.push_data(mut actor, batch)
+        assert rejected is .None
+        scope {
+            let server = fork { serve_request(listener, "201 Created", "{}")? }
+            let pushed: Option<()> = try named.push_data(mut actor, batch)
+            let request = server.join()?
+            assert pushed is .Some(_) && request.starts_with("POST /v2/datasets/other/items ")
+        }
+        assert actor.total_charged() == 9 && actor.remaining_microusd() == 1
+    }
+}
+
+@timeout(ms: 10000)
+test "a partial budget rejects a whole batch and ambiguous writes retain their reservation" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let prices = fixture_prices(3)
+        prices.insert(DEFAULT_DATASET_EVENT.clone(), 3)
+        actor.configure_charging(5, move prices)?
+        let dataset = actor.open_dataset()?
+        let batch = std.json.Value.parse(r#"[{"n":1},{"n":2}]"#)?
+        let refused: Option<()> = try dataset.push_data(mut actor, batch)
+        assert refused is .None && actor.remaining_microusd() == 5
+        let row = std.json.Value.parse(r#"{"n":1}"#)?
+        scope {
+            let server = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let pushed: Option<()> = try dataset.push_data(mut actor, row)
+            let request = server.join()?
+            assert pushed is .None && request.ends_with(row.encode())
+        }
+        assert actor.total_charged() == 0 && actor.remaining_microusd() == 2
+        assert actor.get_charged_event_count(DEFAULT_DATASET_EVENT) == 0
+        assert actor.charge("page", 1, "after-failure")?.charged_count == 0
     }
 }
