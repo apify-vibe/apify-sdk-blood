@@ -59,3 +59,16 @@ test "Apify proxy input aliases validate geographic subdivisions and disabled mo
         assert (try ProxyConfiguration.apify([], "US", "C_")) is .Err(_)
     }
 }
+
+test "Explicit proxy tiers rotate independently and keep sticky sessions within each tier" {
+    let proxy = ProxyConfiguration.tiered([["http://a.test", "http://b.test"], ["https://c.test"]])?
+    let first = proxy.new_proxy_info(0, .Some("shop"))?
+    assert first.hostname == "a.test" && first.proxy_tier == .Some(0)
+    let other = proxy.new_proxy_info(1, .Some("shop"))?
+    assert other.hostname == "c.test" && other.proxy_tier == .Some(1)
+    assert proxy.new_proxy_info(0)?.hostname == "b.test"
+    assert proxy.new_proxy_info(0, .Some("shop"))?.hostname == "a.test"
+    assert (try proxy.new_proxy_info(2)) is .Err(_)
+    assert (try ProxyConfiguration.tiered([])) is .Err(_)
+    assert (try ProxyConfiguration.tiered([["http://a.test"], []])) is .Err(_)
+}

@@ -156,6 +156,7 @@ pub fn Actor.create_proxy_configuration(actor: Actor, options: ProxyOptions = Pr
 
 /// Contains credentials. Keep this value out of logs.
 pub struct ProxyInfo {
+    pub proxy_tier: Option<u64> = .None
     pub url: str
     pub hostname: str
     pub port: u16
@@ -217,4 +218,28 @@ pub fn Actor.proxy_from_input(actor: Actor, input: std.json.Value) -> Option<Pro
         subdivision_code: config.subdivision_code ?? config.apify_proxy_subdivision.clone()
     }
     .Some(actor.create_proxy_configuration(options)?)
+}
+
+/// Each tier keeps its own round-robin position and sticky sessions. The caller
+/// supplies the tier for an attempt, so a failed route never falls back to direct.
+pub struct TieredProxy {
+    priv tiers: Vec<ProxyConfiguration> = []
+}
+
+pub fn ProxyConfiguration.tiered(urls: [Vec<str>]) -> TieredProxy fails { apify_client.ActorError } {
+    if urls.is_empty() { fail storage_error("Expected at least one proxy tier") }
+    let proxy = TieredProxy {}
+    for tier in urls {
+        proxy.tiers.push(ProxyConfiguration.custom(tier.clone())?)
+    }
+    proxy
+}
+
+pub fn TieredProxy.new_proxy_info(mut proxy: TieredProxy, tier: u64, session_id: Option<str> = .None) -> ProxyInfo
+    fails { apify_client.ActorError }
+{
+    if tier >= proxy.tiers.len() { fail storage_error("Unknown proxy tier") }
+    let info = proxy.tiers[tier].new_proxy_info(session_id)?
+    info.proxy_tier = .Some(tier)
+    info
 }

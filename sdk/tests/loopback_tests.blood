@@ -58,3 +58,33 @@ test "Actor reads and pushes over loopback and never falls back to local storage
         assert (try actor.get_input()) is .Err(_)
     }
 }
+
+@timeout(ms: 10000)
+test "SDK read retries are bounded, opt in and never replay a POST" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        assert (try actor.set_read_retries(6)) is .Err(_)
+        actor.set_read_retries(1)?
+        scope {
+            let server = fork {
+                let first = serve_request(listener, "503 Unavailable", "{}")?
+                let second = serve_request(listener, "200 OK", r#"{"data":{"id":"ok"}}"#)?
+                let write = serve_request(listener, "503 Unavailable", "{}")?
+                let read = serve_request(listener, "502 Bad Gateway", "{}")?
+                let last = serve_request(listener, "504 Gateway Timeout", "{}")?
+                [first, second, write, read, last]
+            }
+            let data = try sdk_data(actor, .Get, "datasets/ds")
+            let write = try sdk_request(actor, .Post, "datasets")
+            let read = try sdk_request(actor, .Get, "datasets/ds")
+            let requests = server.join()?
+            assert data?.get("id")?.as_str() == .Some("ok")
+            assert write?.status == 503 && read?.status == 504
+            assert requests[0] == requests[1] && requests[2].starts_with("POST ")
+            assert requests[3].starts_with("GET ") && requests[4].starts_with("GET ")
+        }
+    }
+}

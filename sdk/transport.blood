@@ -11,10 +11,38 @@ pub fn Actor.loopback(port: u16, run_id: str = "run1") -> Actor {
     }
 }
 
+/// Opt in to bounded retries of transient SDK read failures. This leaves the
+/// standalone client, lock acquisitions, run starts and all other writes alone.
+pub fn Actor.set_read_retries(mut actor: Actor, retries: u64) fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    if retries > 5 { fail storage_error("At most five read retries are supported") }
+    actor.read_retries = retries
+}
+
+priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let retries = if method == .Get { actor.read_retries } else { 0u64 }
+    let attempt = 0u64
+    let delay = 250i64
+    loop {
+        let response = sdk_request_once(actor, method, path, body, raw)?
+        if attempt >= retries || (response.status != 502 && response.status != 503 && response.status != 504) {
+            return response
+        }
+        // Never shorten the server's own backoff. Leave such retries to the caller.
+        if response.headers.contains("Retry-After") { return response }
+        std.time.sleep(std.time.millis(delay))
+        delay *= 2
+        attempt += 1
+    }
+}
+
 /// Additional SDK operations that the pinned client doesn't expose yet.
 /// Only a fixed origin receives the platform's credential. Never follow redirects.
 /// Resource code must encode every user-controlled segment before adding it to path.
-priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
+priv fn sdk_request_once(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None, raw: Option<StorageRecord> = .None) -> http.ClientResponse
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {

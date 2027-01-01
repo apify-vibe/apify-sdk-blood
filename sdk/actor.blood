@@ -5,6 +5,7 @@ pub struct Actor {
     priv client: Option<apify_client.ApifyClient>
     priv directory: str
     priv input_key: str
+    priv read_retries: u64 = 0
     priv closed: bool = false
     priv run_id: str = ""
     priv loopback_port: Option<u16> = .None
