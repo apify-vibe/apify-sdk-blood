@@ -2,7 +2,7 @@
 
 We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify-sdk-js/tree/55382e5c967571b7c54612775dca08a6ff13d9f7/src) and [Apify SDK for Python at 523d6b0](https://github.com/apify/apify-sdk-python/tree/523d6b03de103d517dd9a93d12bbd29031daa8dd/src/apify). The [pinned inventory](../spec/sdk.json) groups overloads, static and instance forms, type exports and options with their operations. It covers the Actor API, supporting services, storage operations and optional request integrations.
 
-**153 of 153 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
+**169 of 169 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
 
 - BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
 - Use push_data_with_charging for automatic per-item tracking. The immutable push_data path writes without updating the in-memory counters. Restore flat pay-per-event prices, a finite budget and counts with load_charging, or supply prices and the remaining budget in millionths of a dollar. The manager returns a snapshot.
@@ -83,7 +83,7 @@ We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify
 | getPublicUrl | get_public_url | `KeyValueStore.get_public_url` | done | [storage](../sdk/tests/storage_tests.blood) |
 | addRequest | add_request | `RequestQueue.add_request` | done | [storage](../sdk/tests/storage_tests.blood) |
 | fetchNextRequest | fetch_next_request | `RequestQueue.fetch_next_request` | done | [storage](../sdk/tests/storage_tests.blood) |
-| markRequestHandled | mark_request_as_handled | `RequestQueue.mark_request_handled` | done | [storage](../sdk/tests/storage_tests.blood) |
+| markRequestAsHandled | mark_request_as_handled | `RequestQueue.mark_request_handled` | done | [storage](../sdk/tests/storage_tests.blood) |
 | reclaimRequest | reclaim_request | `RequestQueue.reclaim_request` | done | [storage](../sdk/tests/storage_tests.blood) |
 | debug | debug | `Logger.debug` | done | [storage](../sdk/tests/storage_tests.blood) |
 | info | info | `Logger.info` | done | [storage](../sdk/tests/storage_tests.blood) |
@@ -140,8 +140,7 @@ We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify
 | RequestQueue.getInfo | RequestQueue.get_metadata | `RequestQueue.get_info` | done | [storage](../sdk/tests/storage_tests.blood) |
 | RequestQueue.drop | RequestQueue.drop | `RequestQueue.drop` | done | [storage](../sdk/tests/storage_tests.blood) |
 | addRequests | add_requests | `RequestQueue.add_requests` | done | [storage](../sdk/tests/storage_tests.blood) |
-| getRequest | get_request | `RequestQueue.get_request` | done | [storage](../sdk/tests/storage_tests.blood) |
-| getRequestByUniqueKey | get_request_by_unique_key | `RequestQueue.get_request_by_unique_key` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getRequest | get_request | `RequestQueue.get_request_by_unique_key` | done | [storage](../sdk/tests/storage_tests.blood) |
 | isEmpty | is_empty | `RequestQueue.is_empty` | done | [storage](../sdk/tests/storage_tests.blood) |
 | isFinished | is_finished | `RequestQueue.is_finished` | done | [storage](../sdk/tests/storage_tests.blood) |
 | globs and pseudoUrls | - | `RequestTransform.apply` | done | [request_loader](../sdk/tests/request_loader_tests.blood) |
@@ -165,3 +164,20 @@ We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify
 | KeyValueStore.values | - | `KeyValueStore.values` | done | [store_more](../sdk/tests/store_more_tests.blood) |
 | KeyValueStore.purge | KeyValueStore.purge | `KeyValueStore.purge` | done | [store_more](../sdk/tests/store_more_tests.blood) |
 | KeyValueStore.getAutoSavedValue | - | `KeyValueStore.get_auto_saved_value` | done | [store_more](../sdk/tests/store_more_tests.blood) |
+| Dataset.entries | - | `Dataset.entries` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.values | __aiter__ | `Dataset.values` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.map | - | `Dataset.map` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.reduce | - | `Dataset.reduce` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.export | Dataset.list_items | `Dataset.export` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.exportToCSV | export_to(csv) | `Dataset.export_to_csv` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.exportToJSON | export_to(json) | `Dataset.export_to_json` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| Dataset.purge | Dataset.purge | `Dataset.purge` | done | [dataset_more](../sdk/tests/dataset_more_tests.blood) |
+| addRequestsBatched | add_requests (batched) | `RequestQueue.add_requests_batched` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| checkReadiness | - | `RequestQueue.check_readiness` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| getHandledCount | get_handled_count | `RequestQueue.get_handled_count` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| getPendingCount | - | `RequestQueue.get_pending_count` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| getTotalCount | get_total_count | `RequestQueue.get_total_count` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| extendRequestProcessingTime | - | `RequestQueue.extend_request_processing_time` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| purge | purge | `RequestQueue.purge` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| setExpectedRequestProcessingTime | - | `RequestQueue.set_expected_request_processing_time` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
+| recordPacingSignal | - | `RequestQueue.record_pacing_signal` | done | [queue_more](../sdk/tests/queue_more_tests.blood) |
