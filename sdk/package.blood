@@ -8,5 +8,6 @@ Package {
         Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "f4f331225c18bbcb9291bade5099473c572cf8f7", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "regex", source: .Blood }
     ]
 }

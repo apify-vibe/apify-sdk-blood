@@ -1,0 +1,18 @@
+namespace apify_sdk
+
+test "Actor validates nested inputs, bounds, enums, patterns and Unicode lengths" {
+    provide { std.sys.Env.Empty } {
+        let actor = Actor.init()?
+        let schema = std.json.Value.parse(r#"{"type":"object","required":["names","limit"],"additionalProperties":false,"properties":{"names":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","pattern":"^a","maxLength":2}},"limit":{"type":"integer","minimum":1,"maximum":3},"mode":{"enum":["x","y"]}}}"#)?
+        actor.validate_input(std.json.Value.parse(r#"{"names":["ač"],"limit":2,"mode":"x"}"#)?, schema)?
+        for raw in [r#"{}"#, r#"{"names":["b"],"limit":1}"#, r#"{"names":["a","a"],"limit":2}"#,
+                    r#"{"names":["aaa"],"limit":1}"#, r#"{"names":[],"limit":1}"#, r#"{"names":["a"],"limit":2.5}"#,
+                    r#"{"names":["a"],"limit":0}"#, r#"{"names":["a"],"limit":4}"#, r#"{"names":["a"],"limit":1,"extra":false}"#,
+                    r#"{"names":["a"],"limit":1,"mode":"z"}"#] {
+            let item = std.json.Value.parse(raw)?
+            assert (try actor.validate_input(item, schema)) is .Err(_)
+        }
+        actor.exit()
+        assert (try actor.validate_input(.Null, schema)) is .Err(_)
+    }
+}
