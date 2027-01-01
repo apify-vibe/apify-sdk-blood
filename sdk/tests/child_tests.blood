@@ -90,10 +90,17 @@ test "Named children survive restarts, reject changed input and abort with the p
             let _ = resumed?
             assert (try restored.start("other", .Bool(true), options)) is .Err(_)
             assert restored.child_runs().len() == 1
-            let abort = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"child","status":"ABORTED"}}"#)? }
+            let abort = fork {
+                let stop = serve_request(listener, "200 OK", r#"{"data":{"id":"child","status":"ABORTED"}}"#)?
+                let save = serve_request(listener, "200 OK", "{}")?
+                [stop, save]
+            }
             let finished = try restored.finish()
-            assert abort.join()?.starts_with("POST /v2/actor-runs/child/abort?gracefully=true HTTP")
-            assert finished? == 0
+            let done = abort.join()?
+            assert done[0].starts_with("POST /v2/actor-runs/child/abort?gracefully=true HTTP")
+            assert done[1].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS HTTP")
+            assert done[1].contains("\"status\":\"ABORTED\"")
+            assert finished? == 0 && !restored.child_save_pending()
         }
     }
 }

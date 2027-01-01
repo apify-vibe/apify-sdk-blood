@@ -96,6 +96,11 @@ priv fn active_child(status: str) -> bool {
     status == "RUNNING" || status == "READY" || status == "TIMING-OUT" || status == "ABORTING"
 }
 
+/// ABORTING remains pollable as an active child, but must not receive duplicate graceful aborts.
+priv fn abortable_child(status: str) -> bool {
+    status == "RUNNING" || status == "READY" || status == "TIMING-OUT"
+}
+
 priv const REGISTRY_KEY: str = "APIFY_ACTOR_CHILD_RUNS"
 
 @derive(Copy)
@@ -380,10 +385,13 @@ pub fn Actor.abort_child_runs(mut actor: Actor)
 {
     let failed = false
     for i in 0..actor.children.len() {
-        if !actor.children[i].abort_with_parent || !active_child(actor.children[i].status) { continue }
+        if !actor.children[i].abort_with_parent || !abortable_child(actor.children[i].status) { continue }
         let id = actor.children[i].run_id.clone()
         if (try stop_linked_child(actor, id)) is .Ok(status) {
-            actor.children[i].status = status
+            if actor.children[i].status != status {
+                actor.children[i].status = status
+                if actor.children_loaded { actor.child_save_pending = true }
+            }
         } else { failed = true }
     }
     if failed { fail apify_client.ActorError { message: "Could not abort all child runs" } }

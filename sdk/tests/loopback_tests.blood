@@ -68,6 +68,10 @@ test "SDK read retries are bounded, opt in and never replay a POST" {
         let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
         assert (try actor.set_read_retries(6)) is .Err(_)
         actor.set_read_retries(1)?
+        provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+            std.sim.Env.set_var("APIFY_TOKEN", "should-not-be-read")
+            assert request_token(actor).is_empty()
+        }
         scope {
             let server = fork {
                 let first = serve_request(listener, "503 Unavailable", "{}")?

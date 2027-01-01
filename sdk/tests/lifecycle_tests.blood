@@ -214,38 +214,64 @@ priv fn stall_once(listener: std.os.Fd, delay_ms: i64) -> bool needs { std.sys.N
 }
 
 @timeout(ms: 10000)
-test "Graceful abort immediately stops linked children and persists loaded child state" {
+test "Graceful abort stops linked children, saves changed statuses without prior pending and skips duplicate aborts" {
     provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
-        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let port = std.sys.Net.local_port(listener)?
+        let actor = Actor.loopback(port)
         actor.children_loaded = true
-        actor.child_save_pending = true
         actor.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
         actor.children.push(ChildRun { run_id: "free", status: "RUNNING", abort_with_parent: false })
+        assert !actor.child_save_pending()
         scope {
             let server = fork {
-                let abort = serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTED"}}"#)?
+                let abort = serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTING"}}"#)?
                 let save = serve_request(listener, "200 OK", "{}")?
-                [abort, save]
+                let status = serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)?
+                [abort, save, status]
             }
             let handled = try actor.process_event(r#"{"name":"aborting"}"#)
+            let code: Result<u8, apify_client.ActorError> = if handled is .Ok(_) { try actor.finish(0, .Some("done")) } else { .Ok(0u8) }
             let seen = server.join()?
             handled?
+            assert code? == 0
+            assert !actor.child_save_pending()
+            assert actor.child_runs()[0].status == "ABORTING" && actor.child_runs()[1].status == "RUNNING"
             assert seen[0].starts_with("POST /v2/actor-runs/linked/abort?gracefully=true ")
             assert seen[1].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
-            assert seen[1].contains("\"status\":\"ABORTED\"")
-            assert actor.is_aborting() && !actor.child_save_pending()
-            assert actor.child_runs()[0].status == "ABORTED" && actor.child_runs()[1].status == "RUNNING"
-            // Linked children are already aborted and saved, so finish sends no extra API calls.
-            assert actor.finish()? == 0
+            assert seen[1].contains("\"status\":\"ABORTING\"")
+            assert seen[2].starts_with("PUT /v2/actor-runs/run1 ") && seen[2].contains("done")
+        }
+        // A failed first abort during aborting stays RUNNING so finish retries it and persists the result.
+        let retry_actor = Actor.loopback(port)
+        retry_actor.children_loaded = true
+        retry_actor.children.push(ChildRun { run_id: "retry", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let server = fork {
+                let first_abort = serve_request(listener, "503 Unavailable", "{}")?
+                let second_abort = serve_request(listener, "200 OK", r#"{"data":{"id":"retry","status":"ABORTED"}}"#)?
+                let second_save = serve_request(listener, "200 OK", "{}")?
+                [first_abort, second_abort, second_save]
+            }
+            let handled = try retry_actor.process_event(r#"{"name":"aborting"}"#)
+            let mid_running = retry_actor.child_runs()[0].status == "RUNNING" && !retry_actor.child_save_pending()
+            let code: Result<u8, apify_client.ActorError> = if handled is .Ok(_) { try retry_actor.finish() } else { .Ok(0u8) }
+            let seen = server.join()?
+            handled?
+            assert mid_running && code? == 0 && !retry_actor.child_save_pending()
+            assert retry_actor.child_runs()[0].status == "ABORTED"
+            assert seen[0].starts_with("POST /v2/actor-runs/retry/abort?gracefully=true ")
+            assert seen[1].starts_with("POST /v2/actor-runs/retry/abort?gracefully=true ")
+            assert seen[2].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
+            assert seen[2].contains("\"status\":\"ABORTED\"")
         }
     }
 }
 
 @timeout(ms: 10000)
-test "Finish saves pending child state and still sends terminal status when teardown fails" {
+test "Finish saves changed child statuses from clean pending state and still sends terminal status when teardown fails" {
     provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -253,8 +279,8 @@ test "Finish saves pending child state and still sends terminal status when tear
         let port = std.sys.Net.local_port(listener)?
         let ok_actor = Actor.loopback(port)
         ok_actor.children_loaded = true
-        ok_actor.child_save_pending = true
         ok_actor.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
+        assert !ok_actor.child_save_pending()
         scope {
             let server = fork {
                 let abort = serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTED"}}"#)?
@@ -267,6 +293,7 @@ test "Finish saves pending child state and still sends terminal status when tear
             assert finished? == 0 && !ok_actor.child_save_pending()
             assert seen[0].starts_with("POST /v2/actor-runs/linked/abort?gracefully=true ")
             assert seen[1].starts_with("PUT /v2/key-value-stores/kv/records/APIFY_ACTOR_CHILD_RUNS ")
+            assert seen[1].contains("\"status\":\"ABORTED\"")
             assert seen[2].starts_with("PUT /v2/actor-runs/run1 ") && seen[2].contains("\"isStatusMessageTerminal\":true")
         }
         let failing = Actor.loopback(port)

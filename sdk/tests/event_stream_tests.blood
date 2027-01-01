@@ -207,5 +207,29 @@ test "event stream honors legacy URL alias and stops reconnecting on permanent c
             assert actor.event_state.as_str() == .Some("systemInfo ")
         }
         actor.exit()
+        // Empty managed reads after aborting must not reapply linked-child aborts.
+        let api = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move api)
+        let managed = Actor.loopback(std.sys.Net.local_port(api)?)
+        managed.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let ws_server = fork { send_events(listener, r#"{"name":"aborting"}"#, "")? }
+            let http_server = fork { serve_request(api, "503 Unavailable", "{}")? }
+            let checked = try {
+                provide { tls.Unaudited } {
+                    let socket = managed.open_events(local)?
+                    defer socket.close(http.WsClose.normal(), 500)
+                    assert managed.read_platform_event(mut socket, 2000)?
+                    // Second read returns false with no HTTP call even though the first abort failed.
+                    assert !managed.read_platform_event(mut socket, 2000)?
+                }
+            }
+            let ws_res = ws_server.join()
+            let http_res = http_server.join()
+            assert ws_res?
+            assert http_res?.starts_with("POST /v2/actor-runs/linked/abort?gracefully=true ")
+            checked?
+        }
+        managed.exit()
     }
 }

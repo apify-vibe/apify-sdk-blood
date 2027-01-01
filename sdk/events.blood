@@ -23,6 +23,7 @@ priv struct EventRegistry {
     finished: bool = false
     interval_ns: u64 = PERSIST_INTERVAL_NS
     pending_message: Option<str> = .None
+    pending_abort: bool = false
     terminal: bool = false
 }
 
@@ -107,6 +108,7 @@ pub fn Actor.handle_event(mut actor: Actor, json: str) fails { apify_client.Acto
     emit_event(mut actor, event)
     if event.name == "migrating" || event.name == "aborting" {
         actor.migrating = event.name == "migrating"
+        if event.name == "aborting" { actor.events.pending_abort = true }
         finish_events(mut actor, event.name == "migrating")
     }
 }
@@ -122,9 +124,11 @@ priv fn apply_platform_events(mut actor: Actor)
         if (try actor.set_status_message(text, terminal)) is .Err(_) { actor.message = .None }
         actor.events.pending_message = .None
     }
-    if actor.is_aborting() && actor.is_at_home() {
-        if (try actor.abort_child_runs()) is .Err(_) && actor.children_loaded {
-            actor.child_save_pending = true
+    if actor.events.pending_abort && actor.is_at_home() {
+        actor.events.pending_abort = false
+        if (try actor.abort_child_runs()) is .Err(_) {
+            // Leave failed children abortable for retry during finish().
+            actor.events.pending_abort = false
         }
         if actor.child_save_pending && (try actor.save_child_runs()) is .Err(_) {
             actor.child_save_pending = true
