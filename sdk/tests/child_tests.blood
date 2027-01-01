@@ -63,7 +63,7 @@ test "Named children survive restarts, reject changed input and abort with the p
         let port = std.sys.Net.local_port(listener)?
         let actor = Actor.loopback(port)
         let running = r#"{"data":{"id":"child","status":"RUNNING"}}"#
-        let options = ChildOptions { run_name: .Some("first"), abort_with_parent: true }
+        let options = ChildOptions { run_name: .Some("first"), abort_with_parent: .Some(true) }
         scope {
             let server = fork {
                 let read = serve_request(listener, "404 Not Found", "{}")?

@@ -1,0 +1,171 @@
+namespace apify_sdk
+
+test "inherited timeout rounds up to whole seconds and never selects an unlimited run" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.Clock.Fixed } {
+        let options: Map<str, str> = Map.new()
+        options.insert("timeout", "inherit")
+        let path = "runs"
+        inherit_timeout(mut path, options)?
+        assert path == "runs"
+        let deadline = std.time.add(std.sys.Clock.wall(), std.time.millis(2001))?
+        std.sim.Env.set_var("ACTOR_TIMEOUT_AT", std.time.format_rfc3339(deadline))
+        inherit_timeout(mut path, options)?
+        assert path == "runs?timeout=3"
+        std.sim.Env.set_var("ACTOR_TIMEOUT_AT", "1970-01-01T00:00:00Z")
+        let expired = "runs?build=latest"
+        inherit_timeout(mut expired, options)?
+        assert expired == "runs?build=latest&timeout=1"
+        std.sim.Env.set_var("ACTOR_TIMEOUT_AT", "bad")
+        assert (try inherit_timeout(mut path, options)) is .Err(_)
+    }
+}
+
+@timeout(ms: 20000)
+test "Actor and task starts and calls send raw input bytes with their declared content type" {
+    provide { std.tasks.PoolTasks, std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sim.Env.set_var("ACTOR_TIMEOUT_AT", "1970-01-01T00:00:00.000Z")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { persist: false })?
+        let raw = StorageRecord { data: std.bytes.of_str("a,b\n1,2"), content_type: "text/csv" }
+        let options = ChildOptions { raw_input: .Some(raw.clone()) }
+        options.query.insert("timeout", "inherit")
+        assert (try actor.call("job", .Bool(true), options)) is .Err(_)
+        let changed = options.clone()
+        changed.raw_input = .Some(StorageRecord { data: raw.data.clone(), content_type: "text/plain" })
+        assert child_checksum(false, "job", .Null, options) != child_checksum(false, "job", .Null, changed)
+        changed.raw_input = .Some(StorageRecord { data: [], content_type: "text/csv" })
+        assert child_checksum(false, "job", .Null, options) != child_checksum(false, "job", .Null, changed)
+        changed.raw_input = .Some(StorageRecord { data: [], content_type: "text/csv\r\nX-Test: bad" })
+        assert (try actor.start_task("job", .Null, changed)) is .Err(_)
+        let done = r#"{"data":{"id":"child","status":"SUCCEEDED"}}"#
+        scope {
+            for mode in ["start", "call", "start_task", "call_task"] {
+                let server = fork { serve_request(listener, "201 Created", done)? }
+                let run = match mode {
+                    "start" => try actor.start("job", .Null, options)
+                    "call" => try actor.call("job", .Null, options)
+                    "start_task" => try actor.start_task("job", .Null, options)
+                    _ => try actor.call_task("job", .Null, options)
+                }
+                let request = server.join()?
+                let prefix = if mode.ends_with("_task") { "actor-tasks" } else { "actors" }
+                assert request.starts_with("POST /v2/$prefix/job/runs?timeout=1 HTTP")
+                assert std.text.ascii_lower_str(request).contains("\r\ncontent-type: text/csv\r\n")
+                assert request.ends_with("\r\n\r\na,b\n1,2")
+                assert run?.get("id")?.as_str() == .Some("child")
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "resurrection permits only documented run parameters and safely encodes values" {
+    provide { std.tasks.PoolTasks, std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sim.Env.set_var("ACTOR_TIMEOUT_AT", "1970-01-01T00:00:00Z")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let query: Map<str, str> = Map.new()
+        query.insert("build", "alpha&more")
+        query.insert("timeout", "inherit")
+        query.insert("memory", "256")
+        query.insert("maxItems", "10")
+        query.insert("maxTotalChargeUsd", "0.5")
+        query.insert("restartOnError", "false")
+        scope {
+            let server = fork { serve_request(listener, "201 Created", r#"{"data":{"id":"a"}}"#)? }
+            let run = try actor.resurrect("a", query)
+            let request = server.join()?
+            assert request.starts_with("POST /v2/actor-runs/a/resurrect?memory=256&maxItems=10&maxTotalChargeUsd=0.5&restartOnError=false&build=alpha%26more&timeout=1 HTTP")
+            assert run?.get("id")?.as_str() == .Some("a")
+        }
+        assert (try actor.resurrect("a/b", query)) is .Err(_)
+        query.insert("forcePermissionLevel", "invalid")
+        assert (try actor.resurrect("a", query)) is .Err(_)
+    }
+}
+
+@timeout(ms: 15000)
+test "deleted runs require explicit replacement and named reuse can unlink an existing child" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { max_concurrent: 1 })?
+        actor.children_loaded = true
+        let options = ChildOptions { run_name: .Some("named") }
+        actor.children.push(ChildRun { run_id: "first", status: "RUNNING", abort_with_parent: true,
+            run_name: .Some("named"), checksum: .Some(child_checksum(false, "job", .Null, options)) })
+        let running = r#"{"data":{"id":"second","status":"RUNNING"}}"#
+        scope {
+            let missing = fork { serve_request(listener, "404 Not Found", "{}")? }
+            let refused = try actor.start("job", .Null, options)
+            assert missing.join()?.starts_with("GET /v2/actor-runs/first ")
+            assert refused is .Err(_) && actor.child_runs()[0].run_id == "first"
+            options.replace_deleted = true
+            let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            let failed = try actor.start("job", .Null, options)
+            let _ = down.join()?
+            assert failed is .Err(_) && actor.child_runs()[0].run_id == "first"
+            let server = fork {
+                let read = serve_request(listener, "404 Not Found", "{}")?
+                let start = serve_request(listener, "201 Created", running)?
+                let save = serve_request(listener, "200 OK", "{}")?
+                [read, start, save]
+            }
+            let started = try actor.start("job", .Null, options)
+            let calls = server.join()?
+            assert calls[0].starts_with("GET /v2/actor-runs/first ")
+            assert calls[1].starts_with("POST /v2/actors/job/runs ")
+            assert calls[2].contains("second") && !calls[2].contains("first")
+            assert started?.get("id")?.as_str() == .Some("second")
+            assert actor.child_runs().len() == 1 && actor.child_runs()[0].abort_with_parent
+            options.abort_with_parent = .Some(false)
+            let reuse = fork {
+                let _ = serve_request(listener, "200 OK", running)?
+                serve_request(listener, "200 OK", "{}")?
+            }
+            let reused = try actor.start("job", .Null, options)
+            assert reuse.join()?.contains("\"abortWithParent\":false")
+            assert reused?.get("id")?.as_str() == .Some("second")
+            assert !actor.child_runs()[0].abort_with_parent
+            assert actor.finish()? == 0
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "deleted children and failed terminal text preserve the application exit code" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.children.push(ChildRun { run_id: "deleted", status: "RUNNING", abort_with_parent: true })
+        scope {
+            let aborting = fork {
+                let _ = serve_request(listener, "503 Unavailable", "{}")?
+                serve_request(listener, "200 OK", r#"{"data":{"id":"other","status":"ABORTED"}}"#)?
+            }
+            let aborted = try actor.abort("other", true, .Some("stopping"))
+            assert aborting.join()?.starts_with("POST /v2/actor-runs/other/abort?gracefully=true ")
+            assert aborted?.get("status")?.as_str() == .Some("ABORTED")
+            let server = fork {
+                let abort = serve_request(listener, "404 Not Found", "{}")?
+                let status = serve_request(listener, "503 Unavailable", "{}")?
+                [abort, status]
+            }
+            let finished = try actor.finish(0, .Some("done"))
+            let calls = server.join()?
+            assert calls[0].starts_with("POST /v2/actor-runs/deleted/abort?gracefully=true ")
+            assert calls[1].starts_with("PUT /v2/actor-runs/run1 ")
+            assert finished? == 0 && !actor.initialized() && actor.status_message() is .None
+            assert actor.child_runs()[0].status == "DELETED"
+        }
+    }
+}

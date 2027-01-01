@@ -78,7 +78,7 @@ pub fn Actor.set_status_message(mut actor: Actor, message: str, terminal: bool =
 
 /// The application owns the process. Return this code from its entry point.
 pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     if actor.closed { return actor.final_code }
@@ -89,12 +89,15 @@ pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None
     // even when a migration notice arrived while the last work was completing.
     actor.abort_child_runs()?
     charges?
-    if message is .Some(text) { actor.set_status_message(text, true)? }
+    // Terminal text is best effort. A failed status update must preserve the application's exit code.
+    if message is .Some(text) && (try actor.set_status_message(text, true)) is .Err(_) {
+        actor.message = .None
+    }
     code
 }
 
 pub fn Actor.fail(mut actor: Actor, message: str, code: u8 = 1) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     actor.finish(std.num.max(code, 1u8), .Some(message.clone()))?
@@ -141,16 +144,21 @@ pub fn Actor.abort(actor: Actor, run_id: str = "", gracefully: bool = false, mes
         let update = std.json.object()
         update.push("statusMessage", .Str(value.clone()))
         update.push("isStatusMessageTerminal", .Bool(true))
-        let _ = client.run(id).update(update.finish())?
+        // An optional status update must not prevent a requested abort.
+        let _ = client.run(id).update(update.finish()) catch { apify_client.ActorError { .. } => .Null }
     }
     client.run(id).abort(gracefully)?
 }
 
-pub fn Actor.resurrect(actor: Actor, run_id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+/// Pass run settings as API query keys. For timeout, "inherit" uses the parent's remaining seconds.
+pub fn Actor.resurrect(actor: Actor, run_id: str, query: Map<str, str> = Map.new()) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
-    actor.apify_client()?.run(run_id).resurrect()?
+    let id = apify_client.storage_segment(run_id)?
+    let path = "actor-runs/$id/resurrect${run_options_query(query, false)?}"
+    inherit_timeout(mut path, query)?
+    sdk_data(actor, .Post, path)?
 }
 
 pub struct Webhook {
