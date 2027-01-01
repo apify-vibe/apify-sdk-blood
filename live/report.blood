@@ -1,0 +1,87 @@
+/// What the probe saves for scripts/live_verify.py. It holds only fixed words, HTTP status codes and run IDs.
+namespace live_probe
+
+priv const REPORT_KEY: str = "REPORT"
+
+priv struct Report {
+    areas: Vec<std.json.Value> = []
+    /// The child that `Actor.finish` has to stop. The script checks it after the main run has ended.
+    linked_run: str = ""
+}
+
+priv fn bad(message: str) -> apify_client.ActorError { apify_client.ActorError { message: message.clone() } }
+
+priv fn expect(ok: bool) fails { apify_client.ActorError } {
+    if !ok { fail bad("unexpected result") }
+}
+
+/// Keeps a status code and drops the rest of the message, which could quote data.
+priv fn safe_reason(message: str) -> str {
+    if message == "unexpected result" { return message.clone() }
+    let parts = message.split(" HTTP ")
+    let tail = parts[parts.len() - 1]
+    if parts.len() > 1 && tail.len() == 3 {
+        let status = std.num.parse_u64(tail) ?? 0
+        if status >= 100 && status <= 599 { return "HTTP $status" }
+    }
+    "failed"
+}
+
+priv struct AreaRow {
+    area: str
+    result: str
+    step: str = ""
+    reason: str = ""
+}
+
+priv fn add_row(mut report: Report, row: AreaRow) {
+    let data = std.json.object()
+    data.push("area", .Str(row.area.clone()))
+    data.push("result", .Str(row.result.clone()))
+    data.push("step", .Str(row.step.clone()))
+    data.push("reason", .Str(row.reason.clone()))
+    report.areas.push(data.finish())
+}
+
+/// Saved after each area, so that a run that breaks off still says how far it came.
+priv fn save_report(report: Report, actor: apify_sdk.Actor, finished: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let rows: buf<std.json.Value> = std.buf.new()
+    for row in report.areas { rows.push(row.clone()) }
+    let data = std.json.object()
+    data.push("areas", .List { items: rows })
+    data.push("linkedRun", .Str(report.linked_run.clone()))
+    data.push("finished", .Bool(finished))
+    let value = data.finish()
+    for _ in 0..3 {
+        let saved: Option<()> = try actor.set_value(REPORT_KEY, value)
+        if saved is .Some(_) { return }
+        pause(1000)
+    }
+}
+
+priv fn note(mut report: Report, area: str, step: str, problem: Option<str>) {
+    add_row(mut report, if problem is .Some(message) {
+        AreaRow { area: area.clone(), result: "FAIL", step: step.clone(), reason: safe_reason(message) }
+    } else { AreaRow { area: area.clone(), result: "PASS" } })
+}
+
+priv fn skip(mut report: Report, area: str) { add_row(mut report, AreaRow { area: area.clone(), result: "SKIP" }) }
+
+priv fn pause(ms: i64) needs { std.sys.Env, std.sys.Clock } {
+    std.time.sleep(std.time.millis(if offline_port() is .Some(_) { 20 } else { ms }))
+}
+
+/// Set by scripts/test_live_verify.py, which imitates the platform on a port for each run. Counts only without a token.
+priv fn offline_port() -> Option<u16> needs { std.sys.Env } {
+    if !(std.os.env("APIFY_TOKEN") ?? "").is_empty() { return .None }
+    let port = std.num.parse_u64(std.os.env("VERIFY_OFFLINE_PORT") ?? "") ?? 0
+    if port > 0 && port <= 65535 { .Some(port.to_u16()) } else { .None }
+}
+
+priv fn json(text: str) -> std.json.Value fails { apify_client.ActorError } {
+    std.json.Value.parse(text) catch { _ => fail bad("unexpected result") }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str { (value.get(key) ?? .Null).as_str() ?? "" }

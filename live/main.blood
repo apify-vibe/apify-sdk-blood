@@ -1,0 +1,244 @@
+/// An Actor that tests the SDK from inside a run on the platform, and starts itself again as a child.
+/// scripts/live_verify.py builds it, starts it in the mode `main` and reads its report.
+/// Without the platform the same program checks the areas that local files support.
+namespace live_probe
+
+priv layer ProbeApp: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } { builder.add(.Get, "/data", 0)? }
+    fn handle(mut request: http.Request) -> http.Response {
+        if http.unmatched_response(request) is .Some(response) { return response }
+        http.Response.ok("probe app")
+    }
+}
+
+/// The areas in their order, and whether they work with local files too.
+priv const AREAS: [(str, bool); 21] = [
+    ("input", true),
+    ("environment", false),
+    ("status", false),
+    ("log", false),
+    ("default-storages", true),
+    ("dataset", true),
+    ("records", true),
+    ("queue", true),
+    ("aliases", true),
+    ("state", true),
+    ("webhook", false),
+    ("proxy", false),
+    ("charging", false),
+    ("child", false),
+    ("task", false),
+    ("web-server", false),
+    ("reboot", false),
+    ("metamorph", false),
+    ("events", false),
+    ("paid-charge", false),
+    ("migration", false),
+]
+
+/// Two areas depend on more than the platform: a price for the event `probe`, and a migration, which only the
+/// platform can start. The offline tests imitate both.
+priv fn applies(area: str, is_local: bool, actor: apify_sdk.Actor, input: std.json.Value) -> bool {
+    match area {
+        "paid-charge" => actor.get_pricing_info().prices.contains_str("probe")
+        "migration" => actor.is_at_home() && (input.get("migration") ?? .Null).as_bool() == .Some(true)
+        _ => is_local || actor.is_at_home()
+    }
+}
+
+priv fn run_area(area: str, mut actor: apify_sdk.Actor, input: std.json.Value, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let prefix = text_of(input, "prefix")
+    match area {
+        "input" => check_input(actor, mut step)?
+        "environment" => check_environment(actor, mut step)?
+        "status" => check_status(mut actor, mut step)?
+        "log" => check_log(actor, mut step)?
+        "default-storages" => check_default_storages(mut actor, mut step)?
+        "dataset" => check_dataset(mut actor, "$prefix-ds", mut step)?
+        "records" => check_records(mut actor, "$prefix-kv", mut step)?
+        "queue" => check_queue(mut actor, "$prefix-rq", mut step)?
+        "aliases" => check_aliases(mut actor, mut step)?
+        "state" => check_state(mut actor, mut step)?
+        "webhook" => check_webhook(actor, mut step)?
+        "proxy" => check_proxy(actor, mut step)?
+        "charging" => check_charging(mut actor, mut step)?
+        "child" => check_child(mut actor, mut step)?
+        "task" => check_task(mut actor, text_of(input, "taskId"), mut step)?
+        "web-server" => check_web_server(mut actor, mut step)?
+        "reboot" => check_transition(mut actor, "reboot", mut step)?
+        "metamorph" => check_transition(mut actor, "metamorph", mut step)?
+        "events" => check_events(mut actor, mut step)?
+        "paid-charge" => check_paid_charge(mut actor, mut step)?
+        "migration" => check_transition(mut actor, "migration", mut step)?
+        _ => fail bad("unexpected result")
+    }
+}
+
+priv fn run_main(mut actor: apify_sdk.Actor, input: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let report = Report {}
+    let step = ""
+    let at_home = actor.is_at_home()
+    let problem: Option<str> = .None
+    for (area, is_local) in AREAS {
+        if !applies(area, is_local, actor, input) {
+            skip(mut report, area)
+            continue
+        }
+        problem = .None
+        run_area(area, mut actor, input, mut step) catch {
+            apify_client.ActorError { message } => problem = .Some(message.clone())
+            std.sys.IoError { .. } => problem = .Some("failed")
+        }
+        note(mut report, area, step, problem)
+        save_report(report, actor, false)
+    }
+    if at_home {
+        problem = .None
+        report.linked_run = start_linked(mut actor, mut step) catch {
+            apify_client.ActorError { message } => {
+                problem = .Some(message.clone())
+                ""
+            }
+            std.sys.IoError { .. } => {
+                problem = .Some("failed")
+                ""
+            }
+        }
+        // The script adds the row if this worked, because only it can see the end.
+        if problem is .Some(_) { note(mut report, "linked-child", step, problem) }
+    } else { skip(mut report, "linked-child") }
+    save_report(report, actor, true)
+    let _ = actor.finish(0, .Some("Probe finished"))?
+}
+
+/// The pay-per-event Actor of `scripts/live-verify.sh --charge`. It charges one event per run.
+priv fn run_charge(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let report = Report {}
+    let step = ""
+    if actor.get_pricing_info().prices.contains_str("probe") {
+        let problem: Option<str> = .None
+        check_paid_charge(mut actor, mut step) catch {
+            apify_client.ActorError { message } => problem = .Some(message.clone())
+        }
+        note(mut report, "paid-charge", step, problem)
+    } else { skip(mut report, "paid-charge") }
+    save_report(report, actor, true)
+    let _ = actor.finish(0, .Some("Probe finished"))?
+}
+
+/// Saves its text and is done. The parent counts the rows after it resurrected this run.
+priv fn run_echo(mut actor: apify_sdk.Actor, text: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    actor.log()?.info("probe echo $text")
+    let row = std.json.object()
+    row.push("text", .Str(text.clone()))
+    actor.push_data(row.finish())?
+    actor.set_value("OUT", .Str(text.clone()))?
+    let _ = actor.finish()?
+}
+
+/// The platform replaces the container while these wait, so the code behind the wait must not run.
+priv fn run_reboot(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if actor.get_value("BOOTED")? is .Some(_) {
+        actor.set_value("OUT", .Str("reboot"))?
+        let _ = actor.finish()?
+        return
+    }
+    actor.set_value("BOOTED", .Bool(true))?
+    let _ = actor.reboot(.Some(120_000))?
+    fail bad("unexpected result")
+}
+
+/// The SDK reboots by itself when it hears that the run has to move, and the work goes on after that.
+priv fn run_migration(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if actor.get_value("MOVING")? is .Some(_) {
+        actor.set_value("OUT", .Str("migration"))?
+        let _ = actor.finish()?
+        return
+    }
+    actor.set_value("MOVING", .Bool(true))?
+    let _ = actor.listen_events(event_config(), 10_000, 150_000)?
+    fail bad("unexpected result")
+}
+
+priv fn run_metamorph(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let _ = actor.metamorph(actor_id(), child_input("echo", "metamorph"), .None, .None, .Some(120_000))?
+    fail bad("unexpected result")
+}
+
+priv fn run_wait(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let _ = actor.on("aborting", remember_event)?
+    let socket = actor.open_events(event_config())?
+    let announced: Option<()> = try actor.set_value("OUT", .Str("waiting"))
+    let outcome = try {
+        for _ in 0..30 {
+            let _ = actor.read_events(mut socket, 1, 5000)?
+            if actor.is_aborting() { break }
+        }
+    }
+    provide { tls.Unaudited } { socket.close(http.WsClose.normal(), 500) }
+    outcome?
+    expect(announced is .Some(_) && actor.is_aborting() && (actor.event_state.as_str() ?? "").contains("aborting"))?
+    actor.set_value("OUT", .Str("aborting"))?
+    let _ = actor.finish()?
+}
+
+priv fn run_mode(mut actor: apify_sdk.Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let input = actor.get_input()?
+    // Works outside of a run, where nothing can be prepared.
+    if text_of(input, "mode") == "read" { return expect(actor.initialize_proxy()? is .Some(_))? }
+    actor.prepare()?
+    match text_of(input, "mode") {
+        "main" => run_main(mut actor, input)?
+        "charge" => run_charge(mut actor)?
+        "echo" => run_echo(mut actor, text_of(input, "text"))?
+        "web" => provide { ProbeApp } { actor.serve_standby(|_ms: u64| -> bool { false })? }
+        "reboot" => run_reboot(mut actor)?
+        "migration" => run_migration(mut actor)?
+        "metamorph" => run_metamorph(mut actor)?
+        "wait" => run_wait(mut actor)?
+        _ => fail bad("unexpected result")
+    }
+}
+
+/// scripts/test_live_verify.py imitates the platform on a port of its own for each run. That works only without a token.
+priv fn open_actor() -> apify_sdk.Actor needs { std.sys.Env } fails { apify_client.ActorError } {
+    if offline_port() is .Some(port) { return apify_sdk.Actor.loopback(port, std.os.env("ACTOR_RUN_ID") ?? "") }
+    apify_sdk.Actor.init()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let .Ok(actor) = try open_actor() else { return 1 }
+        let done: Option<()> = try run_mode(mut actor)
+        if done is .Some(_) { return 0 }
+        std.sys.Stdio.eprintln("The probe failed")
+        1
+    }
+}

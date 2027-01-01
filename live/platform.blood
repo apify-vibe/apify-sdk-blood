@@ -1,0 +1,277 @@
+/// Areas that exist only inside a platform run.
+namespace live_probe
+
+priv const LOG_MARK: str = "probe log mark"
+
+priv fn actor_id() -> str needs { std.sys.Env } { apify_sdk.Actor.get_env().get_cloned_str("ACTOR_ID") ?? "" }
+
+priv fn check_environment(actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "variables"
+    let env = apify_sdk.Actor.get_env()
+    let run_id = env.get_cloned_str("ACTOR_RUN_ID") ?? ""
+    expect(actor.initialized() && !run_id.is_empty() && !actor_id().is_empty())?
+    step = "configuration"
+    let configuration = actor.configuration()
+    expect(configuration.is_at_home && configuration.run_id == run_id)?
+    step = "current-run"
+    expect(text_of(actor.get_current_run()?, "id") == run_id)?
+}
+
+priv fn check_status(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "send"
+    actor.set_status_message("Probe is running")?
+    expect(actor.status_message() == .Some("Probe is running"))?
+    step = "read-back"
+    expect(text_of(actor.get_current_run()?, "statusMessage") == "Probe is running")?
+}
+
+priv fn check_log(actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "write"
+    let logger = actor.log()?
+    logger.info(LOG_MARK)
+    logger.warning_once("probe warning")
+    logger.warning_once("probe warning")
+    step = "read-back"
+    let id = actor.configuration().run_id
+    for _ in 0..POLLS {
+        let log = actor.apify_client()?.log(id).get()?
+        if log.contains(LOG_MARK) { return expect(log.split("probe warning").len() == 2)? }
+        pause(1000)
+    }
+    fail bad("unexpected result")
+}
+
+priv fn remember_event(event: apify_sdk.ActorEvent, mut state: std.json.Value) {
+    state = .Str("${state.as_str() ?? ""} ${event.name}")
+}
+
+/// The platform's event address is a plain WebSocket inside its network.
+priv fn event_config() -> http.WsDialConfig needs { std.sys.Env } {
+    let env = apify_sdk.Actor.get_env()
+    let url = env.get_cloned_str("ACTOR_EVENTS_WEBSOCKET_URL") ?? (env.get_cloned_str("APIFY_ACTOR_EVENTS_WS_URL") ?? "")
+    let is_internal = url.starts_with("ws://")
+    http.WsDialConfig { allow_insecure: is_internal, allow_private_ips: is_internal }
+}
+
+/// The platform sends `systemInfo` all the time. The SDK makes `persistState` itself, once a minute.
+priv fn check_events(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "subscribe"
+    let first = actor.on("systemInfo", remember_event)?
+    let second = actor.on("persistState", remember_event)?
+    step = "connect"
+    let socket = actor.open_events(event_config())?
+    step = "read"
+    // The offline tests don't wait a minute for it. The SDK's own tests move the clock instead.
+    let is_live = offline_port() is .None
+    let outcome = try {
+        for _ in 0..20 {
+            let _ = actor.read_events(mut socket, 100, 5000)?
+            let seen = actor.event_state.as_str() ?? ""
+            if seen.contains("systemInfo") { step = "persist-state" }
+            if seen.contains("systemInfo") && (seen.contains("persistState") || !is_live) { break }
+        }
+    }
+    provide { tls.Unaudited } { socket.close(http.WsClose.normal(), 500) }
+    outcome?
+    let seen = actor.event_state.as_str() ?? ""
+    expect(seen.contains("systemInfo") && (seen.contains("persistState") || !is_live))?
+    step = "unsubscribe"
+    expect(actor.off(first) && actor.off(second) && !actor.off(first))?
+}
+
+/// The condition can't come true, because the run ends before its time limit.
+priv fn check_webhook(actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "create"
+    let hook = actor.add_webhook(apify_sdk.Webhook {
+        event_types: ["ACTOR.RUN.TIMED_OUT"], request_url: "https://example.com/", idempotency_key: .Some(actor.configuration().run_id)
+    })?
+    expect(!text_of(hook, "id").is_empty())?
+}
+
+priv fn check_proxy(actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "access"
+    let .Some(proxy) = actor.initialize_proxy()? else { fail bad("unexpected result") }
+    step = "url"
+    let url = proxy.new_url(.Some("probe"))?
+    expect(url.starts_with("http://") && url.contains("session-probe") && url.contains("@"))?
+    step = "input"
+    expect(actor.proxy_from_input(json(r#"{"useApifyProxy":true}"#)?)? is .Some(_))?
+    expect(actor.proxy_from_input(json(r#"{"useApifyProxy":false}"#)?)? is .None)?
+}
+
+/// Without prices nothing may be charged.
+priv fn check_charging(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "prices"
+    let pricing = actor.get_pricing_info()
+    let counted = actor.get_charging_manager()
+    expect(pricing.configured == !pricing.prices.is_empty() && counted.confirmed_microusd == actor.total_charged())?
+    if pricing.configured { return }
+    step = "charge"
+    expect(actor.charge("probe", 1, "probe-key")?.charged_count == 0 && actor.total_charged() == 0)?
+}
+
+/// One event called `probe`. Only for an Actor that has a price for it.
+priv fn check_paid_charge(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "affordable"
+    let before = actor.get_charged_event_count("probe")
+    expect(actor.chargeable_within_limit("probe")? > 0)?
+    step = "pay"
+    expect(actor.charge("probe", 1, "probe-${actor.configuration().run_id}")?.charged_count == 1)?
+    expect(actor.get_charged_event_count("probe") == before + 1)?
+    step = "counted"
+    for _ in 0..POLLS {
+        let counts = actor.get_current_run()?.get("chargedEventCounts") ?? .Null
+        if number_of(counts, "probe") == before + 1 { return }
+        pause(1000)
+    }
+    fail bad("unexpected result")
+}
+
+priv fn limits() -> Map<str, str> {
+    let query: Map<str, str> = Map.new()
+    query.insert("memory", "512")
+    query.insert("timeout", "180")
+    query
+}
+
+priv fn child_input(mode: str, text: str) -> std.json.Value {
+    let input = std.json.object()
+    input.push("mode", .Str(mode.clone()))
+    input.push("text", .Str(text.clone()))
+    input.finish()
+}
+
+priv fn wait_for_end(actor: apify_sdk.Actor, run_id: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    for _ in 0..100 {
+        let status = text_of(actor.apify_client()?.run(run_id).get()?, "status")
+        if status != "READY" && status != "RUNNING" && status != "ABORTING" && status != "TIMING-OUT" { return status }
+        pause(2000)
+    }
+    "RUNNING"
+}
+
+/// What a child saved as its result, from its own default store.
+priv fn child_result(actor: apify_sdk.Actor, run: std.json.Value) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let store = actor.open_key_value_store_by_id(text_of(run, "defaultKeyValueStoreId"))?
+    (store.get_value(actor, "OUT")? ?? .Null).as_str() ?? ""
+}
+
+priv fn check_child(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "call"
+    let options = apify_sdk.ChildOptions { run_name: .Some("echo"), query: limits(), wait_secs: .Some(170) }
+    let run = actor.call(actor_id(), child_input("echo", "one"), options)?
+    expect(text_of(run, "status") == "SUCCEEDED" && !actor.child_save_pending())?
+    step = "result"
+    expect(child_result(actor, run)? == "one")?
+    step = "same-name"
+    let id = text_of(run, "id")
+    expect(text_of(actor.call(actor_id(), child_input("echo", "one"), options)?, "id") == id && actor.child_runs().len() == 1)?
+    step = "log"
+    expect(actor.child_log(id)?.contains("probe echo one"))?
+    step = "resurrect"
+    let _ = actor.resurrect(id, limits())?
+    expect(wait_for_end(actor, id)? == "SUCCEEDED")?
+    step = "second-row"
+    expect(has_rows(actor.open_dataset_by_id(text_of(run, "defaultDatasetId"))?, actor, 2)?)?
+}
+
+priv fn check_task(mut actor: apify_sdk.Actor, task_id: str, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "call"
+    let run = actor.call_task(task_id, child_input("echo", "two"), apify_sdk.ChildOptions { query: limits(), wait_secs: .Some(170) })?
+    expect(text_of(run, "status") == "SUCCEEDED")?
+    step = "result"
+    expect(child_result(actor, run)? == "two")?
+}
+
+priv fn get_status(url: str) -> Option<(u16, str)>
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let is_offline = offline_port() is .Some(_)
+    provide { tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: is_offline, allow_private_ips: is_offline }) } {
+        let .Ok(response) = try http.Client.execute(http.ClientRequest.get(url)) else { return .None }
+        .Some((response.status, std.text.from_utf8_lossy(response.body)))
+    }
+}
+
+priv fn check_web_server(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "start"
+    let run = actor.start(actor_id(), child_input("web", ""), apify_sdk.ChildOptions { query: limits() })?
+    let id = text_of(run, "id")
+    step = "answer"
+    let url = text_of(run, "containerUrl")
+    let answered = for _ in 0..40 {
+        if get_status("$url/data") is .Some((200, text)) && text == "probe app" { break true }
+        pause(2000)
+    } else { false }
+    let aborted = try actor.abort(id)
+    expect(answered && !url.is_empty())?
+    step = "abort"
+    let _ = aborted?
+    expect(wait_for_end(actor, id)? == "ABORTED")?
+}
+
+priv fn check_transition(mut actor: apify_sdk.Actor, mode: str, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "start"
+    let run = actor.start(actor_id(), child_input(mode, ""), apify_sdk.ChildOptions { query: limits() })?
+    step = "finish"
+    expect(wait_for_end(actor, text_of(run, "id"))? == "SUCCEEDED")?
+    step = "result"
+    expect(child_result(actor, run)? == mode)?
+}
+
+/// Starts a linked child that waits for the `aborting` event. `Actor.finish` stops it later.
+priv fn start_linked(mut actor: apify_sdk.Actor, mut step: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "start"
+    let run = actor.start(actor_id(), child_input("wait", ""), apify_sdk.ChildOptions { abort_with_parent: .Some(true), query: limits() })?
+    step = "listen"
+    for _ in 0..40 {
+        if child_result(actor, run)? == "waiting" { return text_of(run, "id") }
+        pause(2000)
+    }
+    fail bad("unexpected result")
+}

@@ -1,0 +1,269 @@
+/// Areas that work the same on the platform and with local files, so the offline suite runs them too.
+/// `step` names the last thing that was tried. The script prints it if the area fails.
+namespace live_probe
+
+priv const POLLS: u64 = 15
+
+/// A list can show a write with a short delay on the platform.
+priv fn has_rows(data: apify_sdk.Dataset, actor: apify_sdk.Actor, wanted: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for attempt in 0..POLLS {
+        if data.get_data(actor)?.len() == wanted { return true }
+        if attempt + 1 < POLLS { pause(1000) }
+    }
+    false
+}
+
+priv fn add_n(previous: std.json.Value, row: std.json.Value, _index: u64) -> std.json.Value {
+    std.json.Value.from_u64((previous.as_u64() ?? 0) + number_of(row, "n"))
+}
+
+priv fn number_of(value: std.json.Value, key: str) -> u64 { (value.get(key) ?? .Null).as_u64() ?? 0 }
+
+priv fn check_input(actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    step = "read"
+    let input = actor.get_input()?
+    expect(text_of(input, "mode") == "main")?
+    step = "bytes"
+    expect(json(std.text.from_utf8_lossy(actor.get_input_bytes()?))? == input)?
+    step = "schema"
+    let schema = json(r#"{"type":"object","properties":{"mode":{"type":"string","enum":["main"]}},"required":["mode"]}"#)?
+    actor.validate_input(input, schema)?
+    step = "schema-refusal"
+    expect((try actor.validate_input(json(r#"{"mode":1}"#)?, schema)) is .Err(_))?
+}
+
+priv fn check_default_storages(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "dataset"
+    actor.push_data(json(r#"{"n":1}"#)?)?
+    let data = actor.open_dataset()?
+    expect(has_rows(data, actor, 1)?)?
+    step = "record"
+    actor.set_value("PROBE", json(r#"{"text":"čaj"}"#)?)?
+    expect(text_of(actor.get_value("PROBE")? ?? .Null, "text") == "čaj")?
+    step = "delete-record"
+    actor.set_value("PROBE", .Null)?
+    expect(actor.get_value("PROBE")? is .None)?
+    step = "queue"
+    let queue = actor.open_request_queue()?
+    let id = queue.add_request(actor, json(r#"{"url":"https://example.com/","uniqueKey":"default"}"#)?)?
+    expect(queue.get_request(actor, id)? is .Some(_))?
+}
+
+priv fn check_dataset(mut actor: apify_sdk.Actor, name: str, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "open"
+    let data = actor.open_dataset(name)?
+    expect(actor.open_dataset(name)?.id() == data.id())?
+    step = "push"
+    data.push_data(mut actor, json(r#"[{"n":1,"\u0023debug":"x","a":{"b":1}},{"n":2,"tags":["x","y"]},{"n":4,"text":"a,b"}]"#)?)?
+    expect(has_rows(data, actor, 3)?)?
+    step = "info"
+    expect(data.get_info(actor)?.is_object())?
+    step = "page"
+    let page = data.get_page(actor, apify_sdk.DatasetQuery { offset: 1, limit: 1, desc: true, fields: ["n"] })?
+    expect(page.items.len() == 1 && number_of(page.items[0], "n") == 2 && page.desc)?
+    step = "clean"
+    let clean = data.list_items(actor, apify_sdk.DatasetQuery { clean: true, flatten: ["a"] })?
+    expect(clean.len() == 3 && clean[0].get_view("#debug") is .None && number_of(clean[0], "a.b") == 1)?
+    step = "unwind"
+    let tags: u64 = 0
+    data.iterate_query(actor, apify_sdk.DatasetQuery { unwind: ["tags"] }) { row =>
+        if text_of(row, "tags") == "x" || text_of(row, "tags") == "y" { tags += 1 }
+    }?
+    expect(tags == 2)?
+    step = "iterate"
+    let seen: u64 = 0
+    data.iterate_items(actor) { _ => seen += 1 }?
+    let entries = data.entries(actor, 1, 1)?
+    expect(seen == 3 && data.values(actor, 2)?.len() == 1 && entries.len() == 1 && entries[0].0 == 1)?
+    step = "reduce"
+    let sum = data.reduce(actor, add_n, .Some(std.json.Value.from_u64(0)))?
+    expect(sum == .Some(std.json.Value.from_u64(7)))?
+    let doubled = data.map(actor, { row, _ => std.json.Value.from_u64(number_of(row, "n") * 2) })?
+    expect(doubled.len() == 3 && doubled[2].as_u64() == .Some(8))?
+    step = "export"
+    let store = actor.open_key_value_store()?
+    data.export_to_json(actor, store, "export-json")?
+    expect((store.get_value(actor, "export-json")? ?? .Null).len() == 3)?
+    data.export_to_csv(actor, store, "export-csv", true)?
+    let .Some(csv) = store.get_record(actor, "export-csv")? else { fail bad("unexpected result") }
+    expect(csv.content_type.starts_with("text/csv") && std.text.from_utf8_lossy(csv.data).contains("\"a,b\""))?
+    step = "counters"
+    expect(data.stats().write_count == 1 && data.stats().read_count > 0)?
+    step = "drop"
+    data.drop(mut actor)?
+}
+
+priv fn has_keys(store: apify_sdk.KeyValueStore, actor: apify_sdk.Actor) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for attempt in 0..POLLS {
+        let keys: Vec<str> = []
+        store.keys(actor) { key => keys.push(key.clone()) }?
+        if keys.len() == 3 && keys.contains("counter") && keys.contains("probe-bytes") && keys.contains("probe-json") { return true }
+        if attempt + 1 < POLLS { pause(1000) }
+    }
+    false
+}
+
+priv fn count_records(store: apify_sdk.KeyValueStore, actor: apify_sdk.Actor) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let count: u64 = 0
+    store.entries(actor) { key, record =>
+        if !key.is_empty() && !record.data.is_empty() { count += 1 }
+    }?
+    count
+}
+
+priv fn check_records(mut actor: apify_sdk.Actor, name: str, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "open"
+    let store = actor.open_key_value_store(name)?
+    step = "json"
+    store.set_value(actor, "probe-json", json(r#"{"n":1}"#)?)?
+    expect(number_of(store.get_value(actor, "probe-json")? ?? .Null, "n") == 1)?
+    step = "bytes"
+    let data: Vec<u8> = [0, 255, 65, 128]
+    store.set_record(actor, "probe-bytes", apify_sdk.StorageRecord { data: data.clone(), content_type: "application/octet-stream" })?
+    let .Some(record) = store.get_record(actor, "probe-bytes")? else { fail bad("unexpected result") }
+    expect(record.data == data && record.content_type.starts_with("application/octet-stream"))?
+    step = "exists"
+    expect(store.record_exists(actor, "probe-bytes")? && !store.record_exists(actor, "missing")?)?
+    step = "saved-state"
+    let counter = store.get_auto_saved_value(actor, "counter", json(r#"{"n":1}"#)?) { value => value = std.json.Value.from_u64(number_of(value, "n") + 1) }?
+    expect(counter.as_u64() == .Some(2) && store.get_value(actor, "counter")? == .Some(counter.clone()))?
+    step = "list"
+    expect(has_keys(store, actor)?)?
+    step = "entries"
+    expect(count_records(store, actor)? == 3)?
+    step = "public-url"
+    expect(store.get_public_url("probe-json")?.ends_with("/${store.id()}/records/probe-json"))?
+    step = "delete"
+    store.delete(actor, "probe-json")?
+    expect(store.get_value(actor, "probe-json")? is .None)?
+    step = "drop"
+    store.drop(mut actor)?
+}
+
+priv fn queue_total(queue: apify_sdk.RequestQueue, actor: apify_sdk.Actor, total: u64, handled: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for attempt in 0..POLLS {
+        if queue.get_total_count(actor)? == total && queue.get_handled_count(actor)? == handled { return true }
+        if attempt + 1 < POLLS { pause(1000) }
+    }
+    false
+}
+
+priv fn next_request(mut queue: apify_sdk.RequestQueue, actor: apify_sdk.Actor) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    for _ in 0..POLLS {
+        if queue.fetch_next_request(actor)? is .Some(request) { return request.clone() }
+        pause(1000)
+    }
+    fail bad("unexpected result")
+}
+
+priv fn check_queue(mut actor: apify_sdk.Actor, name: str, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "open"
+    let queue = actor.open_request_queue(name)?
+    step = "add"
+    let first = json(r#"{"url":"https://example.com/1","uniqueKey":"one","userData":{"n":1}}"#)?
+    let id = queue.add_request(actor, first)?
+    expect(queue.add_request(actor, first)? == id)?
+    step = "batch"
+    let more: Vec<std.json.Value> = []
+    for n in 2..29 { more.push(json("{\"url\":\"https://example.com/$n\",\"uniqueKey\":\"k$n\"}")?) }
+    expect(queue.add_requests_batched(actor, more)?.len() == 27)?
+    step = "counts"
+    expect(queue_total(queue, actor, 28, 0)? && queue.get_pending_count(actor)? == 28)?
+    step = "unique-key"
+    let .Some(found) = queue.get_request_by_unique_key(actor, "one")? else { fail bad("unexpected result") }
+    expect(text_of(found, "id") == id && number_of(found.get("userData") ?? .Null, "n") == 1)?
+    step = "fetch"
+    let request = next_request(mut queue, actor)?
+    step = "extend-lock"
+    expect(queue.extend_request_processing_time(actor, request, 120)?)?
+    step = "reclaim"
+    queue.reclaim_request(actor, request, true)?
+    step = "fetch-again"
+    let again = next_request(mut queue, actor)?
+    expect(text_of(again, "id") == text_of(request, "id"))?
+    step = "handle"
+    queue.mark_request_handled(actor, again)?
+    expect(queue_total(queue, actor, 28, 1)?)?
+    step = "readiness"
+    expect(queue.check_readiness(actor)? == "ready" && !queue.is_finished(actor)?)?
+    step = "counters"
+    expect(queue.stats().write_count > 0)?
+    step = "purge"
+    queue.purge(actor)?
+    expect(queue.is_empty(actor)?)?
+    step = "drop"
+    queue.drop(mut actor)?
+}
+
+priv fn check_aliases(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "open"
+    let data = actor.open_dataset_alias("probe")?
+    let store = actor.open_key_value_store_alias("probe")?
+    let queue = actor.open_request_queue_alias("probe")?
+    step = "reopen"
+    expect(actor.open_dataset_alias("probe")?.id() == data.id())?
+    step = "by-id"
+    expect(actor.open_dataset_by_id(data.id())?.id() == data.id())?
+    expect(actor.open_key_value_store_by_id(store.id())?.id() == store.id())?
+    expect(actor.open_request_queue_by_id(queue.id())?.id() == queue.id())?
+    step = "drop"
+    data.drop(mut actor)?
+    store.drop(mut actor)?
+    queue.drop(mut actor)?
+}
+
+priv fn check_state(mut actor: apify_sdk.Actor, mut step: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    step = "use-state"
+    let one = actor.use_state("PROBE_STATE", std.json.Value.from_u64(0)) { value => value = std.json.Value.from_u64((value.as_u64() ?? 0) + 1) }?
+    let two = actor.use_state("PROBE_STATE", std.json.Value.from_u64(0)) { value => value = std.json.Value.from_u64((value.as_u64() ?? 0) + 1) }?
+    expect(one.as_u64() == .Some(1) && two.as_u64() == .Some(2))?
+    step = "request-list"
+    let sources = json(r#"[{"url":"https://example.com/1"},{"url":"https://example.com/2"}]"#)?
+    provide { tls.Unaudited, http.ClientFetch(http.ClientFetchConfig {}) } {
+        let list = apify_sdk.ApifyRequestList.open(sources)?
+        expect(list.fetch_next_request() is .Some(_))?
+        step = "save-list"
+        list.save_state(actor, "PROBE_LIST")?
+        step = "restore-list"
+        let restored = apify_sdk.ApifyRequestList.open(sources)?
+        expect(restored.restore_state(actor, "PROBE_LIST")? && restored.position() == 1)?
+        let .Some(second) = restored.fetch_next_request() else { fail bad("unexpected result") }
+        expect(text_of(second, "url") == "https://example.com/2")?
+    }
+}

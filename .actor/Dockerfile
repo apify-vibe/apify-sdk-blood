@@ -36,13 +36,17 @@ WORKDIR /opt/blood/deps
 COPY --chown=blood:blood workspace.blood package.lock ./
 COPY --chown=blood:blood sdk/package.blood ./sdk/
 COPY --chown=blood:blood .actor/package.blood ./.actor/
+COPY --chown=blood:blood live/package.blood ./live/
 RUN blood pkg fetch
 
 WORKDIR /work
 COPY --chown=blood:blood workspace.blood package.lock ./
 COPY --chown=blood:blood sdk/*.blood ./sdk/
 COPY --chown=blood:blood .actor/*.blood ./.actor/
-RUN blood build --release --offline example.main -o /work/actor
+COPY --chown=blood:blood live/*.blood ./live/
+# scripts/live_verify.py changes this to live_probe.main for its temporary Actor.
+ARG PROGRAM=example.main
+RUN blood build --release --offline "$PROGRAM" -o /work/actor
 
 FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN useradd --create-home --uid 1000 blood

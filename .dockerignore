@@ -5,3 +5,4 @@
 !.actor/*.json
 !.actor/*.blood
 !sdk/*.blood
+!live/*.blood

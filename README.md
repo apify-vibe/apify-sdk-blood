@@ -99,4 +99,6 @@ After `migrating` or `aborting`, the SDK sends one final `persistState` and stop
 
 Run `CONTAINER_ENGINE=podman scripts/test.sh`. The first image build fetches the pinned compiler and dependencies. Tests run offline with in-memory storage, simulated settings and clocks, and loopback HTTP and WebSocket servers. They need no credentials and make no live platform calls.
 
+The suite also runs the [live tests](live/README.md) against a fake platform on loopback. `scripts/live-verify.sh` runs them on the real one with your token. It only reads, unless you pass `--write`, which builds a temporary private Actor and deletes it again.
+
 Run `scripts/test.sh scrapy` separately to test the optional Python bridge. The [example image smoke test](.actor/README.md) checks the compiled Actor as a nonroot process.

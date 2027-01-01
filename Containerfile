@@ -36,10 +36,29 @@ WORKDIR /opt/blood/deps
 COPY --chown=blood:blood workspace.blood package.lock ./
 COPY --chown=blood:blood sdk/package.blood ./sdk/
 COPY --chown=blood:blood .actor/package.blood ./.actor/
+COPY --chown=blood:blood live/package.blood ./live/
 RUN blood pkg fetch
+
+FROM dependencies AS probe-build
+WORKDIR /work
+COPY --chown=blood:blood workspace.blood package.lock ./
+COPY --chown=blood:blood sdk/*.blood ./sdk/
+COPY --chown=blood:blood .actor/*.blood ./.actor/
+COPY --chown=blood:blood live/*.blood ./live/
+RUN blood build --release --offline live_probe.main -o /tmp/live-probe
+
+# For scripts/live-verify.sh only. It never sees a token before it runs.
+FROM toolchain AS verify
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3
+USER blood
+COPY --from=probe-build /tmp/live-probe /usr/local/bin/live-probe
+WORKDIR /work
+ENTRYPOINT ["python3", "-B", "/work/scripts/live_verify.py"]
+
 FROM toolchain
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal
+RUN apt-get update && apt-get install -y --no-install-recommends python3
 USER blood
 COPY --from=dependencies --chown=blood:blood /opt/blood/pkgs /opt/blood/pkgs
 WORKDIR /work

@@ -24,6 +24,16 @@ if [[ ${1:-} == scrapy ]]; then
         "${isolated[@]}" -i "$python_image" python /work/integrations/scrapy/test_bridge.py verify
     exit 0
 fi
+if [[ $# == 0 || $1 == live ]]; then
+    # The same two images that scripts/live-verify.sh and the platform build, here without network and token.
+    "$engine" build -q --build-arg PROGRAM=live_probe.main -f .actor/Dockerfile . >/dev/null
+    verify=$("$engine" build -q --target verify -f Containerfile .)
+    "$engine" run --rm --init --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --memory 2g --memory-swap 2g --cpus 2 \
+        --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m -v "$PWD:/work:ro" \
+        --entrypoint python3 "$verify" -B scripts/test_live_verify.py
+    if [[ $# != 0 ]]; then exit 0; fi
+fi
 "$engine" run --rm --init --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges --memory 2g --memory-swap 2g --cpus 2 \
     --pids-limit 256 --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \

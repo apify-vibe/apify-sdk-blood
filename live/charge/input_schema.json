@@ -1,0 +1,17 @@
+{
+    "title": "BLOOD SDK charge test",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "mode": {
+            "title": "Mode",
+            "type": "string",
+            "description": "The test charges one event.",
+            "editor": "select",
+            "enum": ["charge"],
+            "default": "charge",
+            "prefill": "charge"
+        }
+    },
+    "required": ["mode"]
+}
