@@ -191,7 +191,10 @@ pub fn Actor.open_request_queue_by_id(actor: Actor, id: str) -> RequestQueue
     needs { std.sys.Random } fails { apify_client.ActorError, std.sys.IoError }
 {
     ensure_open(actor)?
-    RequestQueue { id: apify_client.storage_segment(id)?, client_key: random_id("queue")? }
+    let key = if !actor.run_id.is_empty() && actor.run_id.len() <= 32 {
+        apify_client.storage_segment(actor.run_id)?
+    } else { random_id("queue")? }
+    RequestQueue { id: apify_client.storage_segment(id)?, client_key: key }
 }
 
 pub fn Actor.open_request_queue_alias(mut actor: Actor, alias: str) -> RequestQueue

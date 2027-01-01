@@ -138,15 +138,18 @@ test "platform queue locks, updates, releases and marks handled with one client 
         let queue = actor.open_request_queue()?
         let locked = r#"{"data":{"items":[{"id":"r1","url":"https://example.com","uniqueKey":"one","lockExpiresAt":"soon"}]}}"#
         scope {
+            let full = r#"{"data":{"id":"r1","url":"https://example.com","uniqueKey":"one","userData":{"label":"A"},"payload":"data"}}"#
             let server = fork {
                 let add = serve_request(listener, "201 Created", r#"{"data":{"requestId":"r1"}}"#)?
                 let lock = serve_request(listener, "201 Created", locked)?
+                let get = serve_request(listener, "200 OK", full)?
                 let put = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
                 let unlock = serve_request(listener, "204 No Content", "")?
                 let again = serve_request(listener, "201 Created", locked)?
+                let reread = serve_request(listener, "200 OK", full)?
                 let done = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
                 let info = serve_request(listener, "200 OK", r#"{"data":{"pendingRequestCount":0}}"#)?
-                [add, lock, put, unlock, again, done, info]
+                [add, lock, put, unlock, again, done, info, get, reread]
             }
             let outcome: Option<()> = try platform_queue(actor, mut queue)
             let calls = server.join()?
@@ -154,6 +157,9 @@ test "platform queue locks, updates, releases and marks handled with one client 
             assert calls[0].starts_with("POST /v2/request-queues/rq/requests?")
             assert calls[1].starts_with("POST /v2/request-queues/rq/head/lock?limit=1")
             assert calls[1].contains("lockSecs=60")
+            assert calls[7].starts_with("GET /v2/request-queues/rq/requests/r1 ")
+            assert calls[8].starts_with("GET /v2/request-queues/rq/requests/r1 ")
+            assert calls[2].contains("userData") && calls[5].contains("payload")
             assert calls[2].contains("forefront=true") && !calls[2].contains("handledAt")
             assert calls[3].starts_with("DELETE /v2/request-queues/rq/requests/r1/lock?")
             assert calls[5].starts_with("PUT /v2/request-queues/rq/requests/r1?")

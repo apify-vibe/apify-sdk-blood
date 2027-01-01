@@ -107,7 +107,13 @@ priv fn next_available(queue: RequestQueue, actor: Actor, lock: bool, lock_secs:
         } else { sdk_data(actor, .Get, "$path?$query")? }
         let .List { items } = data.get("items") ?? .Null else { fail storage_error("Missing queue items") }
         if items.len() == 0 { return .None }
-        return .Some(items[0].clone())
+        if !lock { return .Some(items[0].clone()) }
+        // A locked head item omits headers, payload and user data. Preserve them on the next PUT.
+        let id = storage_field(items[0], "id")?
+        let .Some(full) = queue.get_request(actor, id)? else { return .None }
+        if storage_field(full, "id")? != id { fail storage_error("Unexpected queue request ID") }
+        if !(full.get("handledAt") ?? .Null).is_null() { return .None }
+        return .Some(full.clone())
     }
     for entry in read_queue(actor, queue.id)? {
         if entry.handled || queue.leased.contains(storage_field(entry.request, "id")?) { continue }
