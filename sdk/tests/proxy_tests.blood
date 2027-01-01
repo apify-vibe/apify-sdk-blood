@@ -72,3 +72,67 @@ test "Explicit proxy tiers rotate independently and keep sticky sessions within 
     assert (try ProxyConfiguration.tiered([])) is .Err(_)
     assert (try ProxyConfiguration.tiered([["http://a.test"], []])) is .Err(_)
 }
+
+test "Apify Proxy has a default address, and a password in the options overrides the environment" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        let given = ProxyConfiguration.apify([], "", "", "a@b")?
+        assert given.new_url()? == "http://auto:a%40b@proxy.apify.com:8000"
+        for key in ["APIFY_PROXY_HOSTNAME", "APIFY_PROXY_PORT", "APIFY_PROXY_PASSWORD"] { std.sim.Env.set_var(key, "") }
+        assert (try ProxyConfiguration.apify([])) is .Err(_)
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "environment")
+        let automatic = ProxyConfiguration.apify([])?
+        assert automatic.new_url()? == "http://auto:environment@proxy.apify.com:8000"
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "9000")
+        let actor = Actor.init()?
+        let proxy = actor.create_proxy_configuration(ProxyOptions { groups: ["a.b~c_1"], password: "option" })?
+        assert proxy.new_url()? == "http://groups-a.b~c_1:option@proxy.apify.com:9000"
+        let joined = ProxyConfiguration.apify(["A", "B"], "", "", "a+b c%")?
+        let info = joined.new_proxy_info()?
+        assert info.username == "groups-A+B" && info.password == "a+b c%" && info.groups == ["A", "B"]
+        let custom = ProxyConfiguration.custom(["http://a+b:c+d%2Be@one.test:1"])?
+        let login = custom.new_proxy_info()?
+        assert login.username == "a+b" && login.password == "c+d+e"
+        for port in ["0", "65536", "8000x"] {
+            std.sim.Env.set_var("APIFY_PROXY_PORT", port)
+            assert (try ProxyConfiguration.apify([])) is .Err(_)
+        }
+        for group in ["", "a-b", "a+b", "a,b", "a b", "a@b", "a:b"] {
+            assert (try ProxyConfiguration.apify([group.clone()], "", "", "x")) is .Err(_)
+        }
+    }
+}
+
+/// Which proxy the input selects: custom URLs, or groups, country and subdivision.
+priv fn selected(text: str) -> str fails { apify_client.ActorError, std.json.Bad } {
+    let .Some(options) = ProxyOptions.from_input(std.json.Value.parse(text)?)? else { return "off" }
+    if !options.urls.is_empty() && options.groups.is_empty() { return std.text.join(options.urls, " ") }
+    "${std.text.join(options.urls, " ")}[${std.text.join(options.groups, "+")}]${options.country_code}_${options.subdivision_code}"
+}
+
+test "proxy input from the Console ignores null fields, empty overrides and the mode that isn't selected" {
+    for (text, expected) in [
+        (r#"{}"#, "[]_")
+        (r#"{"useApifyProxy":true}"#, "[]_")
+        (r#"{"useApifyProxy":null,"proxyUrls":null,"groups":null,"apifyProxyGroups":null,"countryCode":null,"apifyProxyCountry":null,"subdivisionCode":null,"apifyProxySubdivision":null}"#, "[]_")
+        (r#"{"useApifyProxy":false}"#, "off")
+        (r#"{"useApifyProxy":false,"proxyUrls":[]}"#, "off")
+        (r#"{"useApifyProxy":false,"proxyUrls":null,"apifyProxyGroups":["A"]}"#, "off")
+        (r#"{"useApifyProxy":false,"proxyUrls":["http://a.test"],"apifyProxyGroups":["A"],"apifyProxyCountry":"US"}"#, "http://a.test")
+        (r#"{"useApifyProxy":true,"proxyUrls":["http://a.test"],"apifyProxyGroups":["A"],"apifyProxyCountry":"US","apifyProxySubdivision":"CA"}"#, "[A]US_CA")
+        (r#"{"proxyUrls":["http://a.test"]}"#, "http://a.test")
+        (r#"{"groups":[],"apifyProxyGroups":["A"],"countryCode":"","apifyProxyCountry":"US","subdivisionCode":"","apifyProxySubdivision":"CA"}"#, "[A]US_CA")
+        (r#"{"groups":["B"],"apifyProxyGroups":["A"],"countryCode":"DE","apifyProxyCountry":"US"}"#, "[B]DE_")
+        (r#"{"proxyUrls":["http://a.test"],"groups":["A"]}"#, "http://a.test[A]_")
+    ] {
+        assert selected(text)? == expected
+    }
+    for text in ["null", "[]", r#"{"useApifyProxy":"true"}"#, r#"{"proxyUrls":"http://a.test"}"#, r#"{"apifyProxyGroups":[1]}"#] {
+        assert (try ProxyOptions.from_input(std.json.Value.parse(text)?)) is .Err(_)
+    }
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "example")
+        let actor = Actor.init()?
+        // Nothing says which of the two is meant.
+        assert (try actor.proxy_from_input(std.json.Value.parse(r#"{"proxyUrls":["http://a.test"],"groups":["A"]}"#)?)) is .Err(_)
+    }
+}

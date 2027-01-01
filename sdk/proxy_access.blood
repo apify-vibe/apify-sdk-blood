@@ -1,0 +1,196 @@
+/// The parts of proxy setup that use the network: the password of the account and the access check.
+namespace apify_sdk
+
+priv const STATUS_TIMEOUT_NS: u64 = 4_000_000_000
+priv const STATUS_ATTEMPTS: u64 = 2
+priv const MAX_STATUS_BYTES: u64 = 65_536
+
+/// Create a proxy configuration like the JavaScript and Python SDKs do. Without a password in the options or
+/// the environment, this reads it from the account of the current token. Then it asks Apify Proxy if the
+/// account may use the selected groups, unless `check_access` is false. A missing password or a refusal is an
+/// error on the platform. In a local run it logs a warning and returns `.None`, and the run goes on without a proxy.
+/// A check that gets no answer doesn't stop the run. Custom proxies need no password and aren't checked.
+pub fn Actor.initialize_proxy(actor: Actor, options: ProxyOptions = ProxyOptions {}, check_access: bool = true) -> Option<ProxyConfiguration>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if !options.urls.is_empty() || options.generator is .Some(_) {
+        return .Some(actor.create_proxy_configuration(options)?)
+    }
+    let chosen = options.clone()
+    if chosen.password.is_empty() && env_non_empty(["APIFY_PROXY_PASSWORD"]) is .None {
+        // Report invalid options before sending anything.
+        chosen.password = "unknown"
+        let _ = actor.create_proxy_configuration(chosen)?
+        chosen.password = account_proxy_password(actor)?
+        if chosen.password.is_empty() {
+            if actor.is_at_home() { fail apify_client.ActorError { message: "Missing Apify Proxy password. Set APIFY_PROXY_PASSWORD" } }
+            // The logger hides every line with the word password.
+            actor.log()?.warning("Missing Apify Proxy credentials. Running without a proxy.")
+            return .None
+        }
+    }
+    let proxy = actor.create_proxy_configuration(chosen)?
+    if !check_access { return .Some(proxy) }
+    let .Some(status) = proxy_status(proxy)? else {
+        actor.log()?.warning("The Apify Proxy access check got no answer. Status 407 on later requests means that the account can't use the selected proxies.")
+        return .Some(proxy)
+    }
+    if (status.get("connected") ?? .Null).as_bool() == .Some(false) {
+        let reason = (status.get("connectionError") ?? .Null).as_str() ?? "Apify Proxy refused the connection"
+        if actor.is_at_home() { fail apify_client.ActorError { message: reason.clone() } }
+        actor.log()?.warning("$reason Running without a proxy.")
+        return .None
+    }
+    proxy.man_in_the_middle = (status.get("isManInTheMiddle") ?? .Null).as_bool() == .Some(true)
+    .Some(proxy)
+}
+
+/// Whether the access check found that the proxy reads encrypted traffic. False without a check.
+pub fn ProxyConfiguration.is_man_in_the_middle(proxy: ProxyConfiguration) -> bool {
+    proxy.man_in_the_middle
+}
+
+/// Empty if there is no token or the account has no proxy password. A failed request is an error only on the platform.
+priv fn account_proxy_password(actor: Actor) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let token = request_token(actor)
+    if token.is_empty() && actor.loopback_port is .None { return "" }
+    let result: Result<str, apify_client.ActorError> = try {
+        let response = sdk_request_with_token(actor, .Get, "users/me", .None, .None, .None, token, false)?
+        if !response.is_ok() { fail apify_client.ActorError { message: "Apify API returned HTTP ${response.status} for the account" } }
+        let .Ok(user) = try response.json<std.json.Value>() else {
+            fail apify_client.ActorError { message: "Expected a JSON response" }
+        }
+        let account = user.get("data") ?? .Null
+        let proxy = account.get("proxy") ?? .Null
+        (proxy.get("password") ?? .Null).as_str() ?? ""
+    }
+    match result {
+        .Ok(password) => password.clone()
+        .Err(error) => {
+            if actor.is_at_home() { fail error }
+            actor.log()?.warning("Could not read the Apify account: ${error.message}")
+            ""
+        }
+    }
+}
+
+/// What Apify Proxy says about this configuration, or `.None` if two attempts got no usable answer.
+priv fn proxy_status(proxy: ProxyConfiguration) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let address = env_non_empty(["APIFY_PROXY_STATUS_URL"]) ?? "http://proxy.apify.com"
+    while address.ends_with("/") { address = address[0..address.len() - 1].clone() }
+    let .Ok(url) = try http.parse_url("$address/?format=json") else {
+        fail apify_client.ActorError { message: "Invalid proxy status URL" }
+    }
+    if !(url.scheme is .Http) || address.contains("?") || address.contains("#") || address.contains("@") {
+        fail apify_client.ActorError { message: "Invalid proxy status URL" }
+    }
+    let copy = proxy.clone()
+    let info = copy.new_proxy_info()?
+    for _ in 0..STATUS_ATTEMPTS {
+        if ask_proxy(info, url) is .Some(status) { return .Some(status) }
+    }
+    .None
+}
+
+/// Send one request in the form for a forward proxy: the full URL in the first line, and the login in a header.
+priv fn ask_proxy(info: ProxyInfo, url: http.Url) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup }
+{
+    let deadline = std.sys.Clock.now() + STATUS_TIMEOUT_NS
+    let login = std.enc.base64_str("${info.username}:${info.password}", .Standard)
+    let .Ok(head) = try http.format_request_head(.Get, url, "application/json", "Proxy-Authorization: Basic $login\r\n", 0, false) else { return .None }
+    let line_end = head.find("\r\n") ?? head.len()
+    let request = "GET ${http.url_text(url)} HTTP/1.1${head[line_end..]}"
+    let .Some(peer) = dial_proxy(info, deadline) else { return .None }
+    provide { tls.Unaudited } {
+        let .Ok(socket) = try http.Socket.from_fd(move peer) else { return .None }
+        defer socket.close()
+        let sent: Option<()> = try socket.write_all(std.bytes.of_str(request), deadline)
+        if sent is .None { return .None }
+        let answer: Option<Option<std.json.Value>> = try read_status(mut socket, deadline)
+        answer ?? .None
+    }
+}
+
+priv fn dial_proxy(info: ProxyInfo, deadline: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup }
+{
+    let .Ok(addresses) = try http.HostLookup.resolve(info.hostname) else { return .None }
+    for address in addresses {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let left = deadline - now
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let target = match http.parse_ip(address) {
+            .Some(.V4 { addr }) => std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(addr)), info.port)
+            .Some(.V6 { hi, lo }) => std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr { hi, lo }), info.port)
+            .None => continue
+        }
+        if (try std.sys.Net.connect(target, .Some(timeout))) is .Ok(peer) { return .Some(peer) }
+    }
+    .None
+}
+
+/// The JSON object of a successful answer. Anything else, such as status 407 or a page of text, is no answer.
+priv fn read_status(mut socket: http.Socket, deadline: u64) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error }
+{
+    let bytes = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    while bytes.len() <= MAX_STATUS_BYTES {
+        if (try http.scan_head(bytes.view_of(), mut scanned)) is .Ok(end) {
+            let .Ok(head) = try http.parse_reply_head(bytes.view_of()[0..end], false) else { return .None }
+            if head.status < 200 || head.status > 299 { return .None }
+            let body = bytes.view_of()[end..].to_vec()
+            return read_status_body(mut socket, head.framing, move body, deadline)?
+        }
+        if socket.read(mut bytes, 4096, deadline)? == 0 { return .None }
+    }
+    .None
+}
+
+priv fn read_status_body(mut socket: http.Socket, framing: http.BodyFraming, move start: Vec<u8>, deadline: u64) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error }
+{
+    let body = std.bytes.Bytes.new()
+    let received = move start
+    let decoder = http.ChunkedDecoder.new()
+    loop {
+        let done = match framing {
+            .Empty => true
+            .Sized { len } => {
+                body.push_bytes(received)
+                body.len() >= len
+            }
+            .Chunked => {
+                // The decoder keeps an unfinished chunk, so each byte goes in once.
+                let taken: Option<u64> = try decoder.feed_bounded(received, mut body, MAX_STATUS_BYTES)
+                let .Some(used) = taken else { return .None }
+                received = received[used..].to_vec()
+                decoder.is_done()
+            }
+            .UntilClose => {
+                body.push_bytes(received)
+                false
+            }
+        }
+        if body.len() > MAX_STATUS_BYTES || received.len() > MAX_STATUS_BYTES { return .None }
+        if !done {
+            let more = std.bytes.Bytes.new()
+            if socket.read(mut more, 4096, deadline)? > 0 {
+                if framing is .Chunked { received.push_bytes(more.view_of()) } else { received = more.view_of().to_vec() }
+                continue
+            }
+            if !(framing is .UntilClose) { return .None }
+        }
+        let .Ok(status) = try std.json.Value.parse_bytes(body.view_of()) else { return .None }
+        return if status.is_object() { .Some(status) } else { .None }
+    }
+}

@@ -28,6 +28,87 @@ priv fn matches_type(value: std.json.Value, kind: str) -> bool {
     }
 }
 
+/// A JSON number without rounding: digits with no zeros at either end, times a power of ten. Zero has no digits.
+priv struct Decimal {
+    negative: bool
+    digits: Vec<u8>
+    exponent: i64
+}
+
+/// `.None` for an exponent that no real number needs.
+priv fn read_decimal(number: std.json.Number) -> Option<Decimal> {
+    let bytes: [u8] = number.text
+    let digits: Vec<u8> = []
+    let exponent: i64 = 0
+    let fraction = false
+    for at in 0..bytes.len() {
+        let b = bytes[at]
+        if b == 'e' || b == 'E' {
+            let from = if at + 1 < bytes.len() && bytes[at + 1] == '+' { at + 2 } else { at + 1 }
+            let parsed: Option<i64> = try std.num.parse_i64(number.text[from..])
+            let .Some(power) = parsed else { return .None }
+            if power > 1_000_000_000 || power < -1_000_000_000 { return .None }
+            exponent += power
+            break
+        }
+        if b == '.' { fraction = true }
+        if !std.text.is_ascii_digit(b) { continue }
+        if fraction { exponent -= 1 }
+        if b != '0' || !digits.is_empty() { digits.push(b) }
+    }
+    while !digits.is_empty() && digits[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+        exponent += 1
+    }
+    if digits.is_empty() { return .Some(Decimal { negative: false, digits, exponent: 0 }) }
+    .Some(Decimal { negative: number.text.starts_with("-"), digits, exponent })
+}
+
+/// Exact, because 0.3 / 0.1 isn't 3 in floating point. `.None` for a step with more than 18 digits.
+priv fn is_multiple(number: std.json.Number, step: std.json.Number) -> Option<bool> {
+    let .Some(a) = read_decimal(number) else { return .None }
+    let .Some(b) = read_decimal(step) else { return .None }
+    if b.digits.is_empty() || b.negative { return .Some(false) }
+    if b.digits.len() > 18 { return .None }
+    if a.digits.is_empty() { return .Some(true) }
+    // The last digit of `a` isn't zero, so a step with more zeros than `a` can't divide it.
+    if a.exponent < b.exponent { return .Some(false) }
+    let divisor: u64 = 0
+    for digit in b.digits { divisor = divisor * 10 + (digit - '0').to_u64() }
+    let rest: u64 = 0
+    for digit in a.digits { rest = (rest * 10 + (digit - '0').to_u64()) % divisor }
+    // A divisor under 2^60 has at most 60 factors of 2 or 5, so more zeros change nothing.
+    for _ in 0..std.num.min<i64>(a.exponent - b.exponent, 60) { rest = rest * 10 % divisor }
+    .Some(rest == 0)
+}
+
+priv fn exact_multiple(value: std.json.Value, step: std.json.Value) -> Option<bool> {
+    if value is .Number { value: number } && step is .Number { value: size } { return is_multiple(number, size) }
+    .None
+}
+
+/// The same text for values that JSON Schema calls equal: in any order of fields, and for 1, 1.0 and 1e0.
+priv fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Number { value: number } => match read_decimal(number) {
+            .Some(n) => "${if n.negative { "-" } else { "" }}${std.text.from_utf8_lossy(n.digits)}e${n.exponent}"
+            .None => number.text.clone()
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(canonical(items[i])) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.Value.Str(keys[i].clone()).encode()}:${canonical(values[i])}") }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => value.encode()
+    }
+}
+
 priv fn validate_value(value: std.json.Value, schema: std.json.Value, path: str, depth: u64)
     fails { apify_client.ActorError }
 {
@@ -42,10 +123,11 @@ priv fn validate_value(value: std.json.Value, schema: std.json.Value, path: str,
     }
     if (try schema.get("enum")) is .Ok(allowed) {
         let .List { items } = allowed else { fail invalid_field(path, "Invalid enum") }
-        let found = for i in 0..items.len() { if items[i] == value { break true } } else { false }
+        let wanted = canonical(value)
+        let found = for i in 0..items.len() { if canonical(items[i]) == wanted { break true } } else { false }
         if !found { fail invalid_field(path, "Not in enum") }
     }
-    if (try schema.get("const")) is .Ok(expected) && value != expected { fail invalid_field(path, "Unexpected value") }
+    if (try schema.get("const")) is .Ok(expected) && canonical(value) != canonical(expected) { fail invalid_field(path, "Unexpected value") }
     if value is .Object { keys, values } {
         check_size(schema, path, keys.len(), "minProperties", "maxProperties")?
         if (try schema.get("required")) is .Ok(required) {
@@ -75,7 +157,7 @@ priv fn validate_value(value: std.json.Value, schema: std.json.Value, path: str,
         let unique = (schema.get("uniqueItems") ?? std.json.Value.Null) == .Bool(true)
         let seen: Set<str> = Set.new()
         for i in 0..items.len() {
-            if unique && !seen.insert(items[i].encode()) { fail invalid_field(path, "Repeated item") }
+            if unique && !seen.insert(canonical(items[i])) { fail invalid_field(path, "Repeated item") }
             if (try schema.get("items")) is .Ok(child) { validate_value(items[i], child, "$path[$i]", depth + 1)? }
         }
     }
@@ -100,7 +182,7 @@ priv fn validate_value(value: std.json.Value, schema: std.json.Value, path: str,
                 "maximum" => number <= n
                 "exclusiveMinimum" => number > n
                 "exclusiveMaximum" => number < n
-                _ => n > 0.0 && (number / n).floor() == number / n
+                _ => exact_multiple(value, bound) ?? (n > 0.0 && (number / n).floor() == number / n)
             }
             if !ok { fail invalid_field(path, rule) }
         }

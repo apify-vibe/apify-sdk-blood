@@ -9,6 +9,8 @@ pub struct Actor {
     priv read_retries: u64 = 0
     priv closed: bool = false
     priv run_id: str = ""
+    /// The default key-value store on the platform, which holds the input.
+    priv store_id: str = ""
     priv loopback_port: Option<u16> = .None
     priv children: Vec<ChildRun> = []
     priv child_save_pending: bool = false
@@ -87,7 +89,8 @@ priv fn init_actor(home: str, directory: str, key: str) -> Actor
     if lower == "1" || lower == "true" {
         let run_id = env_non_empty(["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID", "APIFY_ACT_RUN_ID"]) ?? ""
         let credential = std.os.env("APIFY_TOKEN") ?? ""
-        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key, credential, run_id }
+        let store_id = env_non_empty(["ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "APIFY_DEFAULT_KEY_VALUE_STORE_ID"]) ?? ""
+        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key, credential, run_id, store_id }
     }
     if lower != "0" && lower != "false" { fail apify_client.ActorError { message: "Invalid APIFY_IS_AT_HOME" } }
     if directory.is_empty() { fail apify_client.ActorError { message: "Missing local storage directory" } }
@@ -102,12 +105,17 @@ priv fn ensure_open(actor: Actor) fails { apify_client.ActorError } {
     if actor.closed { fail apify_client.ActorError { message: "Actor already exited" } }
 }
 
+/// A missing input fails with a message that starts with `NOT_FOUND`, and an input that isn't JSON or text
+/// with `PARSE_FAILED`. Every other message comes from the API or the file system. `set_read_retries` applies.
 pub fn Actor.get_input(actor: Actor) -> std.json.Value
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
-    if actor.client is .Some(client) { return prepare_input(client.get_record(actor.input_key)?, .Null) }
+    if actor.is_at_home() {
+        let response = input_response(actor)?
+        return prepare_input(parse_input(response.body, response.headers.get("Content-Type") ?? "")?, .Null)
+    }
     read_actor_input(actor) catch {
         std.sys.IoError { .. } => fail apify_client.ActorError { message: "Could not read local input" }
         _ => ?

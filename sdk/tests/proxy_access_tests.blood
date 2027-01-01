@@ -1,0 +1,161 @@
+namespace apify_sdk
+
+/// Answers one connection after another, each with whole response bytes, and returns the requests.
+priv fn serve_raw(listener: std.os.Fd, answers: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    for answer in answers {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let bytes = std.bytes.Bytes.new()
+        while !(bytes.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv(peer, mut bytes)? == 0 { break }
+        }
+        requests.push(bytes.to_str() ?? "")
+        std.sys.Net.send(peer, answer)?
+    }
+    requests
+}
+
+priv fn json_answer(body: str, status: str = "200 OK") -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Chunks of up to nine bytes, so that their sizes have one digit.
+priv fn in_chunks(body: str) -> str {
+    let wire = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 9, body.len())
+        wire.push("${end - at}\r\n${body[at..end]}\r\n")
+        at = end
+    }
+    "${wire}0\r\n\r\n"
+}
+
+priv struct AccessRun {
+    result: Result<Option<ProxyConfiguration>, apify_client.ActorError>
+    requests: Vec<str>
+}
+
+/// The API and the proxy are the same loopback server, which answers in the order of the requests.
+/// A missing or an extra request fails the test: `answers` has to match exactly.
+priv fn initialize(answers: [str], local: bool, password: str, options: ProxyOptions = ProxyOptions {}, check_access: bool = true) -> AccessRun
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("APIFY_TOKEN", "should-not-be-read")
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "127.0.0.1")
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "$port")
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", password)
+        std.sim.Env.set_var("APIFY_PROXY_STATUS_URL", "http://status.test/")
+        let actor = Actor.loopback(port)
+        if local { actor.client = .None }
+        scope {
+            let server = fork { serve_raw(listener, answers)? }
+            let result = try actor.initialize_proxy(options, check_access)
+            AccessRun { result, requests: server.join()? }
+        }
+    }
+}
+
+priv fn usable(run: AccessRun) -> bool { run.result is .Ok(.Some(_)) }
+
+priv const CONNECTED: str = r#"{"connected":true,"connectionError":"","isManInTheMiddle":true}"#
+priv const REFUSED: str = r#"{"connected":false,"connectionError":"No access to group A.","isManInTheMiddle":false}"#
+
+@timeout(ms: 20000)
+test "the access check sends one forward-proxy request with the login of the configuration" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for local in [false, true] {
+            let run = initialize([json_answer(CONNECTED)], local, "a@b:c", ProxyOptions { groups: ["A", "B"], country_code: "US" })?
+            let lines = [line.clone() for line in run.requests[0].split("\r\n")]
+            assert lines[0] == "GET http://status.test/?format=json HTTP/1.1"
+            assert lines.contains("Proxy-Authorization: Basic ${std.enc.base64_str("groups-A+B,country-US:a@b:c", .Standard)}")
+            assert [line.clone() for line in lines if std.text.ascii_lower_str(line) == "host: status.test"].len() == 1
+            assert !run.requests[0].contains("should-not-be-read")
+            let assert .Ok(.Some(proxy)) = run.result
+            assert proxy.is_man_in_the_middle() && proxy.groups == "A+B"
+        }
+        // The password of the options wins, and a check that is off sends nothing.
+        let given = initialize([json_answer(CONNECTED)], false, "environment", ProxyOptions { password: "option" })?
+        assert given.requests[0].contains("Basic ${std.enc.base64_str("auto:option", .Standard)}\r\n")
+        let unchecked = initialize([], false, "environment", ProxyOptions {}, false)?
+        assert unchecked.result is .Ok(.Some(proxy)) && !proxy.is_man_in_the_middle()
+        assert usable(initialize([], false, "", ProxyOptions { urls: ["http://a.test"] })?)
+    }
+}
+
+@timeout(ms: 20000)
+test "a refusal by the proxy stops a platform run and turns the proxy off in a local one" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let platform = initialize([json_answer(REFUSED)], false, "x")?
+        assert platform.result is .Err(error) && error.message == "No access to group A."
+        provide { std.sys.Stdio.Capture } {
+            assert initialize([json_answer(REFUSED)], true, "x")?.result is .Ok(.None)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("WARNING No access to group A. Running without a proxy.")
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "an access check without a usable answer is tried twice and doesn't stop the run" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let size = CONNECTED.len()
+        for bad in [
+            json_answer(REFUSED, "407 Proxy Authentication Required"), json_answer("busy"), json_answer("[]"), json_answer(REFUSED, "302 Found")
+            "HTTP/1.1 200 OK\r\nContent-Length: ${REFUSED.len() + 1}\r\n\r\n$REFUSED", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"con", "nonsense", ""
+        ] {
+            let run = initialize([bad.clone(), bad.clone()], false, "x")?
+            assert usable(run) && run.requests.len() == 2
+            // The second answer counts if only the first one is unusable.
+            assert initialize([bad.clone(), json_answer(REFUSED)], true, "x")?.result is .Ok(.None)
+        }
+        for framing in ["Content-Length: $size\r\n\r\n$CONNECTED", "\r\n$CONNECTED",
+                        "Transfer-Encoding: chunked\r\n\r\n${in_chunks(CONNECTED)}"] {
+            let run = initialize(["HTTP/1.1 200 OK\r\n$framing"], false, "x")?
+            assert run.result is .Ok(.Some(proxy)) && proxy.is_man_in_the_middle()
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a missing password comes from the account, after the options are checked" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let account = json_answer(r#"{"data":{"username":"someone","proxy":{"password":"secret/1"}}}"#)
+        for local in [false, true] {
+            let run = initialize([account.clone(), json_answer(CONNECTED)], local, "")?
+            assert run.requests[0].starts_with("GET /v2/users/me HTTP/1.1\r\n")
+            // A loopback Actor never sends the token.
+            assert !run.requests[0].contains("should-not-be-read")
+            assert run.requests[1].contains("Basic ${std.enc.base64_str("auto:secret/1", .Standard)}\r\n")
+            let assert .Ok(.Some(proxy)) = run.result
+            assert proxy.new_url()?.starts_with("http://auto:secret%2F1@127.0.0.1:")
+        }
+        for answer in [json_answer(r#"{"data":{"username":"someone"}}"#), json_answer(r#"{"data":{"proxy":null}}"#), json_answer("{}", "500 Internal Server Error"), json_answer("text")] {
+            assert initialize([answer.clone()], false, "")?.result is .Err(_)
+            assert initialize([answer.clone()], true, "")?.result is .Ok(.None)
+        }
+        for options in [ProxyOptions { groups: ["a b"] }, ProxyOptions { country_code: "USA" }, ProxyOptions { subdivision_code: "CA" }] {
+            assert initialize([], true, "", options)?.result is .Err(_)
+        }
+    }
+}
+
+test "a local run without a token or a password goes on without a proxy and sends nothing" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        provide { std.sys.Stdio.Capture } {
+            assert actor.initialize_proxy()? is .None
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("WARNING Missing Apify Proxy credentials. Running without a proxy.")
+        }
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "x")
+        for url in ["https://status.test", "ftp://status.test", "http://user@status.test", "http://status.test/?a", "http://status.test/#a", "status.test"] {
+            std.sim.Env.set_var("APIFY_PROXY_STATUS_URL", url)
+            assert (try actor.initialize_proxy()) is .Err(error) && error.message == "Invalid proxy status URL"
+        }
+    }
+}

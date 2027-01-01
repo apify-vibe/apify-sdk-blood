@@ -10,6 +10,8 @@ pub struct ProxyConfiguration {
     priv groups: str = ""
     priv country: str = ""
     priv subdivision: str = ""
+    /// Set by the access check.
+    priv man_in_the_middle: bool = false
 }
 
 /// Custom HTTP(S) proxy endpoints. Select in order, reusing a session's first choice.
@@ -29,25 +31,27 @@ pub fn ProxyConfiguration.custom(move urls: Vec<str>) -> ProxyConfiguration fail
     ProxyConfiguration { urls }
 }
 
-priv fn valid_proxy_part(value: str, session: bool) -> bool {
+/// Group names and session IDs follow the same pattern as in Apify Proxy.
+priv fn valid_proxy_part(value: str) -> bool {
     if value.is_empty() { return false }
     let bytes: [u8] = value
     for b in bytes {
-        if std.text.is_ascii_alnum(b) || b == '_' || (session && (b == '.' || b == '~')) { continue }
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '~' { continue }
         return false
     }
     true
 }
 
 /// Read only run-specific proxy settings, without making a network request.
-/// Supports standard two-letter country codes and explicit group names.
-pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "", subdivision_code: str = "") -> ProxyConfiguration
+/// Supports standard two-letter country codes and explicit group names. The password argument overrides
+/// `APIFY_PROXY_PASSWORD`. Host and port default to `proxy.apify.com:8000`.
+pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "", subdivision_code: str = "", password: str = "") -> ProxyConfiguration
     needs { std.sys.Env } fails { apify_client.ActorError }
 {
-    let host = std.os.env("APIFY_PROXY_HOSTNAME") ?? ""
-    let port = std.num.parse_u64(std.os.env("APIFY_PROXY_PORT") ?? "") ?? 0
-    let password = std.os.env("APIFY_PROXY_PASSWORD") ?? ""
-    if host.is_empty() || port == 0 || port > 65535 || password.is_empty() {
+    let host = env_non_empty(["APIFY_PROXY_HOSTNAME"]) ?? "proxy.apify.com"
+    let port = std.num.parse_u64(env_non_empty(["APIFY_PROXY_PORT"]) ?? "8000") ?? 0
+    let secret = if password.is_empty() { env_non_empty(["APIFY_PROXY_PASSWORD"]) ?? "" } else { password.clone() }
+    if port == 0 || port > 65535 || secret.is_empty() {
         fail apify_client.ActorError { message: "Missing or invalid proxy settings" }
     }
     let bytes: [u8] = host
@@ -71,12 +75,12 @@ pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "", subdivisi
     }
     let selection = ""
     for group in groups {
-        if !valid_proxy_part(group, false) { fail apify_client.ActorError { message: "Invalid proxy group" } }
+        if !valid_proxy_part(group) { fail apify_client.ActorError { message: "Invalid proxy group" } }
         if !selection.is_empty() { selection.push("+") }
         selection.push(group)
     }
     let escaped = ""
-    std.url.encode_component(mut escaped, password)
+    std.url.encode_component(mut escaped, secret)
     ProxyConfiguration { authority: "$escaped@$host:$port", groups: selection, country: std.text.ascii_upper_str(country_code),
         subdivision: std.text.ascii_upper_str(subdivision_code) }
 }
@@ -85,7 +89,7 @@ pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "", subdivisi
 pub fn ProxyConfiguration.new_url(mut proxy: ProxyConfiguration, session_id: Option<str> = .None) -> str
     fails { apify_client.ActorError }
 {
-    if session_id is .Some(id) && (id.len() > 50 || !valid_proxy_part(id, true)) {
+    if session_id is .Some(id) && (id.len() > 50 || !valid_proxy_part(id)) {
         fail apify_client.ActorError { message: "Invalid proxy session ID" }
     }
     if proxy.generator is .Some(generate) {
@@ -123,10 +127,13 @@ pub struct ProxyOptions {
     pub groups: Vec<str> = []
     pub country_code: str = ""
     pub subdivision_code: str = ""
+    /// For Apify Proxy. Overrides `APIFY_PROXY_PASSWORD`.
+    pub password: str = ""
     pub generator: Option<fn(Option<str>) -> str> = .None
 }
 
 /// Constructor validation runs locally. Access checks are optional and use the caller's transport.
+/// `Actor.initialize_proxy` has the check of Apify Proxy built in.
 pub fn ProxyConfiguration.initialize(proxy: ProxyConfiguration, check_access: Option<fn(str) -> bool> = .None) -> bool
     fails { apify_client.ActorError }
 {
@@ -151,7 +158,7 @@ pub fn Actor.create_proxy_configuration(actor: Actor, options: ProxyOptions = Pr
         if options.generator is .Some(callback) { return ProxyConfiguration { generator: .Some(callback) } }
         return ProxyConfiguration.custom(options.urls.clone())?
     }
-    ProxyConfiguration.apify(options.groups, options.country_code, options.subdivision_code)?
+    ProxyConfiguration.apify(options.groups, options.country_code, options.subdivision_code, options.password)?
 }
 
 /// Contains credentials. Keep this value out of logs.
@@ -175,10 +182,11 @@ pub fn ProxyConfiguration.new_proxy_info(mut proxy: ProxyConfiguration, session_
     let .Ok(parsed) = try std.url.parse(url) else { fail apify_client.ActorError { message: "Invalid proxy URL" } }
     let username = ""
     let password = ""
-    std.url.decode_component(parsed.username(), mut username) catch {
+    // A plus sign joins group names. `decode_component` would turn it into a space.
+    std.url.decode_segment(parsed.username(), mut username) catch {
         _ => fail apify_client.ActorError { message: "Invalid proxy username" }
     }
-    std.url.decode_component(parsed.password(), mut password) catch {
+    std.url.decode_segment(parsed.password(), mut password) catch {
         _ => fail apify_client.ActorError { message: "Invalid proxy password" }
     }
     let groups = [part.clone() for part in proxy.groups.split("+") if !part.is_empty()]
@@ -191,32 +199,47 @@ pub fn ProxyConfiguration.new_proxy_info(mut proxy: ProxyConfiguration, session_
 @std.Json(rename_all: "camelCase")
 priv struct ProxyInput {
     use_apify_proxy: Option<bool> = .None
-    proxy_urls: Vec<str> = []
+    proxy_urls: Option<Vec<str>> = .None
     groups: Option<Vec<str>> = .None
-    apify_proxy_groups: Vec<str> = []
+    apify_proxy_groups: Option<Vec<str>> = .None
     country_code: Option<str> = .None
-    apify_proxy_country: str = ""
+    apify_proxy_country: Option<str> = .None
     subdivision_code: Option<str> = .None
-    apify_proxy_subdivision: str = ""
+    apify_proxy_subdivision: Option<str> = .None
+}
+
+/// An empty value doesn't override the field of the Console.
+priv fn first_text(first: Option<str>, second: Option<str>) -> str {
+    let value = first.clone() ?? ""
+    if value.is_empty() { second.clone() ?? "" } else { value }
+}
+
+/// Read a proxy field of the Actor input, or return `.None` if it turns proxies off. A null field counts as absent.
+/// The Console can keep the fields of the mode that isn't selected. `useApifyProxy` decides which ones
+/// count, as in the Python SDK. Without it, custom URLs and Apify Proxy settings can't be combined.
+pub fn ProxyOptions.from_input(input: std.json.Value) -> Option<ProxyOptions> fails { apify_client.ActorError } {
+    let .Ok(config) = try std.json.decode<ProxyInput>(input.encode()) else {
+        fail apify_client.ActorError { message: "Invalid proxy input" }
+    }
+    let urls = config.proxy_urls ?? []
+    if config.use_apify_proxy == .Some(false) {
+        return if urls.is_empty() { .None } else { .Some(ProxyOptions { urls }) }
+    }
+    let groups = config.groups ?? []
+    if groups.is_empty() { groups = config.apify_proxy_groups ?? [] }
+    .Some(ProxyOptions {
+        urls: if config.use_apify_proxy == .Some(true) { [] } else { urls }
+        groups
+        country_code: first_text(config.country_code, config.apify_proxy_country)
+        subdivision_code: first_text(config.subdivision_code, config.apify_proxy_subdivision)
+    })
 }
 
 pub fn Actor.proxy_from_input(actor: Actor, input: std.json.Value) -> Option<ProxyConfiguration>
     needs { std.sys.Env } fails { apify_client.ActorError }
 {
     ensure_open(actor)?
-    let .Ok(config) = try std.json.decode<ProxyInput>(input.encode()) else {
-        fail apify_client.ActorError { message: "Invalid proxy input" }
-    }
-    if config.use_apify_proxy == .Some(false) && config.proxy_urls.is_empty() { return .None }
-    if config.use_apify_proxy == .Some(true) && !config.proxy_urls.is_empty() {
-        fail apify_client.ActorError { message: "Use a single proxy source" }
-    }
-    let options = ProxyOptions {
-        urls: config.proxy_urls.clone()
-        groups: config.groups ?? config.apify_proxy_groups.clone()
-        country_code: config.country_code ?? config.apify_proxy_country.clone()
-        subdivision_code: config.subdivision_code ?? config.apify_proxy_subdivision.clone()
-    }
+    let .Some(options) = ProxyOptions.from_input(input)? else { return .None }
     .Some(actor.create_proxy_configuration(options)?)
 }
 

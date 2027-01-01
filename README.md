@@ -33,9 +33,9 @@ The first row goes to `storage/datasets/default/000000001.json`. Another run app
 - `ACTOR_INPUT_KEY` selects the record, followed by `APIFY_INPUT_KEY` and then `INPUT`. Keys accept ASCII letters, digits, underscores, and hyphens. Keep one input file in the default key-value store or working directory, either `<key>.json` or `<key>`. A JSON file takes precedence over an older record with a metadata sidecar in the same store.
 - `APIFY_IS_AT_HOME` selects local storage when absent, `0` or `false`. A value of `1` or `true` selects the platform client. Invalid settings or missing platform credentials and storage IDs fail initialization.
 
-`actor.is_at_home()` reports whether the Actor has a platform client. `actor.get_input()` fails if the input is missing or malformed. `actor.push_data(item)` accepts one JSON object. Both operations return errors after `actor.exit()`. Calling `exit()` twice is safe.
+`actor.is_at_home()` reports whether the Actor has a platform client. `actor.get_input()` fails with a message that starts with `NOT_FOUND` if the input is missing and with `PARSE_FAILED` if it isn't JSON or text. The content type of the record decides: text stays text, and other types are only available from `get_input_bytes()`. `actor.push_data(item)` accepts one JSON object. Both operations return errors after `actor.exit()`. Calling `exit()` twice is safe.
 
-Use `get_input_bytes()` for binary input. Local JSON input supports top-level schema defaults and Google Sheets link normalization. Use `validate_input` for explicit schema checks. JSON5 parsing and automatic decryption of encrypted input fields are unavailable.
+Use `get_input_bytes()` for binary input. Local JSON input supports top-level schema defaults and Google Sheets link normalization. Use `validate_input` for explicit schema checks. It compares numbers by their decimal value, so 0.3 is a multiple of 0.1 and 1 equals 1.0. JSON5 parsing and automatic decryption of encrypted input fields are unavailable.
 
 ## Storage
 
@@ -67,13 +67,17 @@ Use `ChildOptions.raw_input` with a `StorageRecord` for bytes and a content type
 
 For a named child, `abort_with_parent: .None` preserves the previous setting and `.Some(false)` unlinks it. Set `replace_deleted` only if a 404 for a named run should start a new paid run. The default is false. Replacement and slot release require five consecutive 404 responses over at least three seconds.
 
-Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK GET requests up to five times. Outside child polling, the default is zero and a Retry-After header leaves scheduling to the caller. Child polling accepts numeric retry delays of up to eight seconds. Writes and direct client calls keep their own behavior.
+Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK GET requests up to five times. This includes the Actor input. Outside child polling, the default is zero and a Retry-After header leaves scheduling to the caller. Child polling accepts numeric retry delays of up to eight seconds. Writes and direct client calls keep their own behavior.
 
 ## Proxy URLs
 
 `apify_sdk.ProxyConfiguration.custom(urls)?` takes a list of HTTP or HTTPS proxy URLs. Call `config.new_url()?` for round-robin selection or `config.new_url(.Some("session1"))?` to reuse an endpoint. The configuration remembers each session for its lifetime.
 
-`apify_sdk.ProxyConfiguration.apify(groups, country_code)?` builds [Apify Proxy](https://docs.apify.com/proxy) URLs using the run's proxy hostname, port and password. Pass an empty list and an empty country code for automatic selection. This supports two-letter countries and [session IDs](https://docs.apify.com/sdk/python/reference/class/ProxyConfiguration) of up to 50 letters, digits, dots, underscores or tildes. URLs can contain credentials. Keep them out of logs. The caller supplies the URL to a proxy-capable transport.
+`apify_sdk.ProxyConfiguration.apify(groups, country_code)?` builds [Apify Proxy](https://docs.apify.com/proxy) URLs using the run's proxy hostname, port and password. Without these settings it uses `proxy.apify.com:8000`. A `password` argument overrides `APIFY_PROXY_PASSWORD`. Group names accept ASCII letters, digits, dots, underscores and tildes. Pass an empty list and an empty country code for automatic selection. This supports two-letter countries and [session IDs](https://docs.apify.com/sdk/python/reference/class/ProxyConfiguration) of up to 50 letters, digits, dots, underscores or tildes. URLs can contain credentials. Keep them out of logs. The caller supplies the URL to a proxy-capable transport.
+
+These calls send nothing. `actor.initialize_proxy(options)?` also does what the JavaScript and Python SDKs do on startup. If there is no password, it reads it from the account of the current token. Then it asks Apify Proxy whether the account can use the selected groups. If not, or if there is no password, a run on the platform fails. A local run logs a warning and gets `.None`, which means that it goes on without a proxy. If the check gets no answer in two attempts of four seconds each, the run keeps the proxy. Pass `check_access: false` to skip the check. `APIFY_PROXY_STATUS_URL` changes its address.
+
+For the proxy field of an Actor input, use `actor.proxy_from_input(field)?`, or pass the result of `ProxyOptions.from_input(field)?` to `initialize_proxy`. Null fields count as absent. If `useApifyProxy` is true, the SDK ignores `proxyUrls`, and if it is false, it ignores the Apify Proxy fields, like the Python SDK. Without `useApifyProxy`, an input with both is an error.
 
 Use `ProxyConfiguration.tiered(urls)?` to group custom URLs by tier. Pass a zero-based tier to `new_proxy_info(tier, session_id)?`. Each tier rotates independently and keeps its own session assignments.
 

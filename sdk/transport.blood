@@ -37,7 +37,7 @@ priv fn sdk_request(
 
 priv fn sdk_request_with_token(
     actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
-    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "",
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "", needs_client: bool = true,
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
@@ -46,7 +46,7 @@ priv fn sdk_request_with_token(
     let attempt = 0u64
     let delay = 250i64
     loop {
-        let response = sdk_request_once_with_token(actor, method, path, body, raw, timeout_ms, token)?
+        let response = sdk_request_once_with_token(actor, method, path, body, raw, timeout_ms, token, needs_client)?
         if attempt >= retries || (response.status != 502 && response.status != 503 && response.status != 504) {
             return response
         }
@@ -71,15 +71,16 @@ priv fn sdk_request_once(
 /// Additional SDK operations that the pinned client doesn't expose yet.
 /// Only a fixed origin receives the platform's credential. Never follow redirects.
 /// Resource code must encode every user-controlled segment before adding it to path.
+/// Only the account lookup works without a platform client, for local runs with a token.
 priv fn sdk_request_once_with_token(
     actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None,
-    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "",
+    raw: Option<StorageRecord> = .None, timeout_ms: Option<u64> = .None, token: str = "", needs_client: bool = true,
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
-    if actor.client is .None { fail apify_client.ActorError { message: "Expected a platform client" } }
+    if needs_client && actor.client is .None { fail apify_client.ActorError { message: "Expected a platform client" } }
     if path.is_empty() || path.starts_with("/") || path.contains("#") || path.contains("\r") || path.contains("\n") {
         fail apify_client.ActorError { message: "Invalid API path" }
     }

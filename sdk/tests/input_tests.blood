@@ -119,3 +119,122 @@ test "startup purge preserves both the default and CLI input records with metada
         }
     }
 }
+
+/// The input as JSON text, or the message of the error.
+priv fn platform_input(listener: std.os.Fd, actor: Actor, status: str, mime: str, body: str) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let server = fork { serve_request(listener, status, body, mime)? }
+        let input = try actor.get_input()
+        let _ = server.join()?
+        match input {
+            .Ok(value) => value.encode()
+            .Err(error) => error.message.clone()
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Missing binary platform input is reported like missing JSON input" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let server = fork { serve_request(listener, "404 Not Found", "{}")? }
+            let bytes = try actor.get_input_bytes()
+            let _ = server.join()?
+            assert bytes is .Err(error) && error.message.starts_with("NOT_FOUND")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "Platform input follows its content type and says why it can't be read" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        for (status, mime, body, expected) in [
+            ("200 OK", "application/json", r#"{"a":1}"#, r#"{"a":1}"#)
+            ("200 OK", "Application/JSON; charset=utf-8", "[1]", "[1]")
+            ("200 OK", "application/problem+json", "{}", "{}")
+            ("200 OK", "application/octet-stream", "42", "42")
+            ("200 OK", "text/plain; charset=utf-8", "42 čaj", r#""42 čaj""#)
+            ("200 OK", "text/csv", "a,b", r#""a,b""#)
+            ("200 OK", "application/json", "{a:1}", "PARSE_FAILED")
+            ("200 OK", "application/json", "", "PARSE_FAILED")
+            ("200 OK", "application/octet-stream", "hello", "PARSE_FAILED")
+            ("200 OK", "image/png", "{}", "PARSE_FAILED")
+            ("404 Not Found", "application/json", r#"{"error":{"type":"record-not-found"}}"#, "NOT_FOUND")
+            ("403 Forbidden", "application/json", "{}", "Input API returned HTTP 403")
+        ] {
+            let seen = platform_input(listener, actor, status, mime, body)?
+            assert if expected == "NOT_FOUND" || expected == "PARSE_FAILED" { seen.starts_with("$expected: ") } else { seen == expected }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Platform input is read again after a transient error only if the caller asks for it" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let once = fork { serve_request(listener, "503 Service Unavailable", "{}")? }
+            let failed = try actor.get_input()
+            let _ = once.join()?
+            assert failed is .Err(error) && error.message == "Input API returned HTTP 503"
+            actor.set_read_retries(1)?
+            let twice = fork {
+                let first = serve_request(listener, "503 Service Unavailable", "{}")?
+                let second = serve_request(listener, "200 OK", r#"{"ok":true}"#)?
+                first == second
+            }
+            let input = try actor.get_input()
+            assert twice.join()?
+            assert input?.get("ok")? == .Bool(true)
+        }
+    }
+}
+
+test "Local input names a missing file and broken JSON, also in a record with metadata" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        assert (try actor.get_input()) is .Err(error) && error.message.starts_with("NOT_FOUND")
+        let path = "storage/key_value_stores/default/INPUT"
+        std.sys.Fs.make_dir_all("storage/key_value_stores/default")?
+        std.sys.Fs.write_atomic("$path.json", "{")?
+        assert (try actor.get_input()) is .Err(error) && error.message.starts_with("PARSE_FAILED")
+        std.sys.Fs.remove("$path.json")?
+        for (mime, body, expected) in [("application/json", "{", "PARSE_FAILED"), ("image/png", "{}", "PARSE_FAILED"), ("text/plain", "{", r#""{""#), ("application/x-none", "", "null")] {
+            std.sys.Fs.write_atomic(path, body)?
+            std.sys.Fs.write_atomic("$path.__metadata__.json", "{\"key\":\"INPUT\",\"content_type\":\"$mime\"}")?
+            match try actor.get_input() {
+                .Ok(value) => { assert value.encode() == expected }
+                .Err(error) => { assert error.message.starts_with(expected) }
+            }
+        }
+        std.sys.Fs.write_atomic(path, [0xff])?
+        std.sys.Fs.write_atomic("$path.__metadata__.json", r#"{"key":"INPUT","content_type":"text/plain"}"#)?
+        assert (try actor.get_input()) is .Err(error) && error.message.starts_with("PARSE_FAILED")
+    }
+}
+
+test "the platform store of the input comes from the environment at startup" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        for (key, value) in [("APIFY_IS_AT_HOME", "1"), ("APIFY_TOKEN", "example"), ("ACTOR_DEFAULT_DATASET_ID", "d"), ("ACTOR_DEFAULT_REQUEST_QUEUE_ID", "q"), ("APIFY_DEFAULT_KEY_VALUE_STORE_ID", "old")] {
+            std.sim.Env.set_var(key, value)
+        }
+        assert Actor.init()?.store_id == "old"
+        std.sim.Env.set_var("ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "new")
+        assert Actor.init()?.store_id == "new"
+    }
+}

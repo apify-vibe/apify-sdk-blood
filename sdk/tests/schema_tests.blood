@@ -29,3 +29,43 @@ test "nullable accepts explicit null while keeping required and non-null constra
         }
     }
 }
+
+priv fn accepts(actor: Actor, value: str, schema: str) -> bool fails { std.json.Bad } {
+    (try actor.validate_input(std.json.Value.parse(value)?, std.json.Value.parse(schema)?)) is .Ok(_)
+}
+
+test "multipleOf compares decimal numbers without rounding" {
+    provide { std.sys.Env.Empty } {
+        let actor = Actor.init()?
+        for (value, step) in [
+            ("0.3", "0.1"), ("-0.3", "0.1"), ("1.1", "0.1"), ("19.99", "0.01"), ("4.35", "0.05"), ("0.0000003", "1e-7"), ("3e-7", "0.0000001")
+            ("0", "0.1"), ("-0.0", "7"), ("0e5", "3"), ("6", "3"), ("6.0", "3"), ("1e3", "8"), ("1E+3", "2.5e1"), ("7.5", "2.5")
+            ("9007199254740993", "3"), ("123456789012345678901234567890", "10"), ("1e300", "1e299"), ("1e300", "1024")
+        ] {
+            assert accepts(actor, value, "{\"multipleOf\":$step}")?
+        }
+        for (value, step) in [
+            ("0.35", "0.1"), ("1", "0.3"), ("19.999", "0.01"), ("5", "10"), ("0.5", "1"), ("9007199254740993", "2"), ("1e300", "3")
+            ("123456789012345678901234567891", "10"), ("1", "0"), ("1", "-1"), ("0", "0"), ("1e-7", "1")
+        ] {
+            assert !accepts(actor, value, "{\"multipleOf\":$step}")?
+        }
+    }
+}
+
+test "uniqueItems, enum and const ignore the order of fields and how a number is written" {
+    provide { std.sys.Env.Empty } {
+        let actor = Actor.init()?
+        let unique = r#"{"uniqueItems":true}"#
+        for value in [r#"[{"a":1,"b":2},{"b":2,"a":1}]"#, "[1,1.0]", "[100,1e2]", "[0,-0.0]", r#"[[{"a":0.10}],[{"a":1e-1}]]"#, "[null,null]"] {
+            assert !accepts(actor, value, unique)?
+        }
+        for value in [r#"[{"a":1,"b":2},{"a":2,"b":1}]"#, r#"[1,"1",true,"true",null,"null"]"#, "[[1,2],[2,1]]", "[1,-1,10,0.1]",
+                      r#"[{"a":{"b":1}},{"a":1,"b":1}]"#, r#"["a,b",["a","b"],{"a":"b"}]"#, "[9007199254740993,9007199254740992]"] {
+            assert accepts(actor, value, unique)?
+        }
+        assert accepts(actor, r#"{"b":1.0,"a":[]}"#, r#"{"enum":[0,{"a":[],"b":1}]}"#)?
+        assert accepts(actor, "2.50", r#"{"const":2.5}"#)?
+        assert !accepts(actor, r#""2.5""#, r#"{"const":2.5}"#)?
+    }
+}

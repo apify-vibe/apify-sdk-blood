@@ -30,8 +30,7 @@ test "Actor reads and pushes over loopback and never falls back to local storage
               std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
-        let client = apify_client.ApifyClient.loopback(std.sys.Net.local_port(listener)?)
-        let actor = Actor { client: .Some(client), directory: "storage", input_key: "INPUT" }
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
         assert actor.is_at_home()
         scope {
             let server = fork { serve_request(listener, "200 OK", r#"{"ok":true}"#)? }

@@ -30,7 +30,7 @@ priv fn find_input_file(actor: Actor) -> str needs { std.sys.Fs } fails { std.sy
 
 /// Return unmodified input bytes, including non-JSON files. The SDK does not decrypt encrypted input fields.
 pub fn Actor.get_input_bytes(actor: Actor) -> Vec<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
@@ -41,12 +41,36 @@ pub fn Actor.get_input_bytes(actor: Actor) -> Vec<u8>
         }
         return std.sys.Fs.read(path) catch { _ => fail apify_client.ActorError { message: "Could not read local input" } }
     }
-    let id = if actor.loopback_port is .Some(_) { "kv" } else {
-        apify_client.storage_segment(std.os.env("ACTOR_DEFAULT_KEY_VALUE_STORE_ID") ?? (std.os.env("APIFY_DEFAULT_KEY_VALUE_STORE_ID") ?? ""))?
-    }
-    let response = sdk_request(actor, .Get, "key-value-stores/$id/records/${actor.input_key}")?
+    input_response(actor)?.body
+}
+
+priv fn input_response(actor: Actor) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let id = if actor.loopback_port is .Some(_) { "kv" } else { apify_client.storage_segment(actor.store_id)? }
+    let path = "key-value-stores/$id/records/${actor.input_key}"
+    let response = sdk_request_with_token(actor, .Get, path, .None, .None, .None, actor.credential)?
+    if response.status == 404 { fail apify_client.ActorError { message: "NOT_FOUND: missing Actor input" } }
     if !response.is_ok() { fail apify_client.ActorError { message: "Input API returned HTTP ${response.status}" } }
-    response.body
+    response
+}
+
+/// Text stays text, whatever it holds. Bytes without a specific type count as JSON, as for a local file without metadata.
+priv fn parse_input(data: [u8], content_type: str) -> std.json.Value fails { apify_client.ActorError } {
+    let mime = std.text.ascii_lower_str(content_type.split(";")[0].trim())
+    if mime == "application/x-none" { return .Null }
+    if mime.starts_with("text/") {
+        let text = std.text.from_utf8_slice(data) catch {
+            _ => fail apify_client.ActorError { message: "PARSE_FAILED: expected UTF-8 text, use get_input_bytes for other data" }
+        }
+        return .Str(text.clone())
+    }
+    let json = mime.is_empty() || mime == "application/json" || mime == "application/octet-stream" || mime.ends_with("+json")
+    if !json { fail apify_client.ActorError { message: "PARSE_FAILED: expected JSON or text, use get_input_bytes for other data" } }
+    std.json.Value.parse_bytes(data) catch {
+        _ => fail apify_client.ActorError { message: "PARSE_FAILED: expected JSON input, use get_input_bytes for binary data" }
+    }
 }
 
 priv fn read_actor_input(actor: Actor) -> std.json.Value
@@ -54,11 +78,11 @@ priv fn read_actor_input(actor: Actor) -> std.json.Value
 {
     let path = find_input_file(actor)?
     let input = if path != actor.input_key && !path.ends_with(".json") && input_file("$path.__metadata__.json")? {
-        read_input(actor.directory, actor.input_key)?
+        let record = read_json<RecordMetadata>("$path.__metadata__.json")?
+        if record.key != actor.input_key { fail apify_client.ActorError { message: "Input key mismatch" } }
+        parse_input(std.sys.Fs.read(path)?, record.content_type)?
     } else {
-        std.json.Value.parse_bytes(std.sys.Fs.read(path)?) catch {
-            _ => fail apify_client.ActorError { message: "PARSE_FAILED: expected JSON input, use get_input_bytes for binary data" }
-        }
+        parse_input(std.sys.Fs.read(path)?, "")?
     }
     if !input.is_object() || input.len() == 0 { return input }
     prepare_input(input, local_input_schema()?)
