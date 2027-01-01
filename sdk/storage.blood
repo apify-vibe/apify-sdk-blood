@@ -177,6 +177,7 @@ pub struct RequestQueue {
     priv id: str
     priv client_key: str
     priv leased: Set<str> = Set.new()
+    priv expected_processing_secs: u64 = 0
 }
 
 pub fn Actor.open_request_queue(actor: Actor, name: str = "") -> RequestQueue

@@ -127,7 +127,7 @@ pub fn RequestQueue.fetch_next_request(mut queue: RequestQueue, actor: Actor, lo
     fails { apify_client.ActorError, std.sys.IoError }
 {
     if lock_secs == 0 { fail storage_error("Expected a positive lock duration") }
-    let .Some(request) = next_available(queue, actor, true, lock_secs)? else { return .None }
+    let .Some(request) = next_available(queue, actor, true, std.num.max(lock_secs, queue.expected_processing_secs))? else { return .None }
     let id = apify_client.storage_segment(storage_field(request, "id")?)?
     let _ = queue.leased.insert(id)
     .Some(request.clone())

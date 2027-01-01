@@ -1,0 +1,108 @@
+namespace apify_sdk
+
+test "queue readiness distinguishes outstanding work, completed work and reusable purged queues" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let queue = actor.open_request_queue()?
+        let first = std.json.Value.parse(r#"{"url":"https://example.com/a","uniqueKey":"one"}"#)?
+        let second = std.json.Value.parse(r#"{"url":"https://example.com/b","uniqueKey":"two"}"#)?
+        assert queue.check_readiness(actor)? == "finished"
+        let invalid: Option<Vec<str>> = try queue.add_requests_batched(actor, [first.clone()], 0)
+        assert invalid is .None
+        let ids = queue.add_requests_batched(actor, [first.clone(), second.clone(), first.clone()], 1, true)?
+        assert ids.len() == 3 && ids[0] == ids[2]
+        assert queue.check_readiness(actor)? == "ready"
+        assert queue.get_total_count(actor)? == 2 && queue.get_pending_count(actor)? == 2
+        let .Some(a) = queue.fetch_next_request(actor)? else { assert false; return }
+        assert storage_field(a, "uniqueKey")? == "two"
+        assert queue.extend_request_processing_time(actor, a, 120)?
+        queue.mark_request_handled(actor, a)?
+        assert !queue.extend_request_processing_time(actor, a, 120)?
+        let .Some(b) = queue.fetch_next_request(actor)? else { assert false; return }
+        assert queue.get_handled_count(actor)? == 1 && queue.get_pending_count(actor)? == 1
+        assert queue.check_readiness(actor)? == "waiting"
+        assert !queue.record_pacing_signal(.Null)
+        queue.set_expected_request_processing_time(180)?
+        queue.set_expected_request_processing_time(90)?
+        assert queue.expected_processing_secs == 180
+        queue.purge(actor)?
+        assert !queue.extend_request_processing_time(actor, b, 60)?
+        assert queue.check_readiness(actor)? == "finished"
+        assert actor.open_request_queue()?.get_total_count(actor)? == 0
+        let _ = queue.add_request(actor, first)?
+        assert queue.check_readiness(actor)? == "ready"
+    }
+}
+
+test "platform queue batches report partial failures and extensions use the lease owner" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let queue = actor.open_request_queue()?
+        let first = std.json.Value.parse(r#"{"url":"https://example.com/a","uniqueKey":"one"}"#)?
+        let full = std.json.Value.parse(r#"{"id":"r1","url":"https://example.com/a","uniqueKey":"one"}"#)?
+        scope {
+            let server = fork {
+                serve_request(listener, "201 Created", r#"{"data":{"processedRequests":[{"uniqueKey":"one","requestId":"r1"}],"unprocessedRequests":[]}}"#)?
+            }
+            let result: Option<Vec<str>> = try queue.add_requests_batched(actor, [first.clone(), first.clone()])
+            let request = server.join()?
+            assert request.starts_with("POST /v2/request-queues/rq/requests/batch?")
+            let .Some(ids) = result else { assert false; return }
+            assert ids.len() == 2 && ids[0] == "r1" && ids[1] == "r1"
+        }
+        scope {
+            let server = fork {
+                serve_request(listener, "201 Created", r#"{"data":{"processedRequests":[],"unprocessedRequests":[{"uniqueKey":"one"}]}}"#)?
+            }
+            let result: Option<Vec<str>> = try queue.add_requests_batched(actor, [first.clone()])
+            let _ = server.join()?
+            assert result is .None
+        }
+        queue.set_expected_request_processing_time(180)?
+        queue.set_expected_request_processing_time(30)?
+        scope {
+            let server = fork {
+                let lock = serve_request(listener, "201 Created", r#"{"data":{"items":[{"id":"r1"}]}}"#)?
+                let _ = serve_request(listener, "200 OK", r#"{"data":{"id":"r1","url":"https://example.com/a","uniqueKey":"one"}}"#)?
+                lock
+            }
+            let result: Option<Option<std.json.Value>> = try queue.fetch_next_request(actor)
+            let request = server.join()?
+            assert request.contains("&lockSecs=180 ")
+            assert result == .Some(.Some(full.clone()))
+        }
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"lockExpiresAt":"2027-01-01T10:00:00Z"}}"#)? }
+            let result = try queue.extend_request_processing_time(actor, full, 90)
+            let request = server.join()?
+            assert request.starts_with("PUT /v2/request-queues/rq/requests/r1/lock?clientKey=${queue.client_key}&lockSecs=90 ")
+            assert result is .Ok(true)
+        }
+        scope {
+            let server = fork { serve_request(listener, "404 Not Found", "{}")? }
+            let result = try queue.extend_request_processing_time(actor, full, 90)
+            let _ = server.join()?
+            assert result is .Ok(false)
+        }
+        scope {
+            let server = fork {
+                let info = serve_request(listener, "200 OK", r#"{"data":{"totalRequestCount":1}}"#)?
+                let page = serve_request(listener, "200 OK", r#"{"data":{"items":[{"id":"r1"}]}}"#)?
+                let deleted = serve_request(listener, "200 OK", r#"{"data":{"processedRequests":[{"id":"r1"}],"unprocessedRequests":[]}}"#)?
+                let last = serve_request(listener, "200 OK", r#"{"data":{"items":[]}}"#)?
+                [info, page, deleted, last]
+            }
+            let result: Option<()> = try queue.purge(actor)
+            let calls = server.join()?
+            assert result is .Some(_) && queue.leased.is_empty()
+            assert calls[0].starts_with("GET /v2/request-queues/rq ")
+            assert calls[1].starts_with("GET /v2/request-queues/rq/requests?limit=25 ")
+            assert calls[2].starts_with("DELETE /v2/request-queues/rq/requests/batch ")
+            assert calls[2].contains(r#"[{"id":"r1"}]"#)
+        }
+    }
+}
