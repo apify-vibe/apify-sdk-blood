@@ -1,0 +1,102 @@
+namespace apify_sdk
+
+test "Actor selects exactly one bare or JSON input in the working directory or default store" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let store = "storage/key_value_stores/default"
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.write_atomic("INPUT", r#"{"origin":"cwd"}"#)?
+        assert actor.get_input()?.get("origin")?.as_str() == .Some("cwd")
+        std.sys.Fs.write_atomic("INPUT.json", "{}")?
+        assert (try actor.get_input()) is .Err(error) && error.message.starts_with("MULTIPLE_FILES")
+        std.sys.Fs.remove("INPUT")?
+        assert actor.get_input()?.is_object()
+        std.sys.Fs.write_atomic("$store/INPUT", "42")?
+        assert (try actor.get_input()) is .Err(_)
+        std.sys.Fs.remove("INPUT.json")?
+        assert actor.get_input()?.as_u64() == .Some(42)
+        std.sys.Fs.write_atomic("$store/INPUT.json", "{}")?
+        assert (try actor.get_input()) is .Err(_)
+        std.sys.Fs.remove("$store/INPUT")?
+        assert actor.get_input()?.is_object()
+        std.sys.Fs.write_atomic("$store/INPUT.json", "{")?
+        assert (try actor.get_input()) is .Err(_)
+    }
+}
+
+test "Raw input preserves bytes, honors the CLI key and rejects use after exit" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = init_actor("0", "tmp", "__CLI_INPUT")?
+        std.sys.Fs.write_atomic("INPUT.json", "{}")?
+        let data: Vec<u8> = [0xff, 0x00, 0xe9]
+        std.sys.Fs.write_atomic("__CLI_INPUT", data)?
+        assert actor.get_input_bytes()? == data
+        assert (try actor.get_input()) is .Err(_)
+        actor.exit()
+        assert (try actor.get_input_bytes()) is .Err(_)
+    }
+}
+
+test "Local input schema search respects configured paths, inline schemas and explicit values" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        std.sys.Fs.make_dir_all(".actor")?
+        std.sys.Fs.write_atomic("INPUT.json", r#"{"flag":false,"empty":null}"#)?
+        std.sys.Fs.write_atomic("INPUT_SCHEMA.json", r#"{"properties":{"from":{"default":"root"}}}"#)?
+        assert actor.get_input()?.get("from")?.as_str() == .Some("root")
+        std.sys.Fs.write_atomic(".actor/INPUT_SCHEMA.json", r#"{"properties":{"from":{"default":"folder"}}}"#)?
+        assert actor.get_input()?.get("from")?.as_str() == .Some("folder")
+        std.sys.Fs.write_atomic(".actor/actor.json", r#"{"input":"./custom.json"}"#)?
+        std.sys.Fs.write_atomic(".actor/custom.json", r#"{"properties":{"count":{"default":5},"flag":{"default":true},"empty":{"default":1},"skip":{"prefill":10}}}"#)?
+        let result = actor.get_input()?
+        assert result.len() == 3 && result.get("count")?.as_u64() == .Some(5)
+        assert result.get("flag")? == .Bool(false) && result.get("empty")?.is_null()
+        std.sys.Fs.write_atomic(".actor/actor.json", r#"{"input":{"properties":{"list":{"default":[1,2]}}}}"#)?
+        assert actor.get_input()?.get("list")? == std.json.Value.parse("[1,2]")?
+        std.sys.Fs.write_atomic(".actor/actor.json", r#"{"input":"../../outside.json"}"#)?
+        assert (try actor.get_input()) is .Err(_)
+    }
+}
+
+test "Only sharing links in top-level request source arrays become Sheets CSV exports" {
+    let base = "https://docs.google.com/spreadsheets/d/aB_1-z"
+    let shared = "$base/edit?usp=sharing"
+    let input = std.json.Value.parse("{\"sources\":[{\"requestsFromUrl\":\"$shared\",\"method\":\"POST\"},{\"url\":\"$shared\"},null],\"requestsFromUrl\":\"$shared\"}")?
+    let result = prepare_input(input, .Null)
+    let sources = result.get("sources")?
+    assert sources.at(0)?.get("requestsFromUrl")?.as_str() == .Some("$base/gviz/tq?tqx=out:csv")
+    assert sources.at(0)?.get("method")?.as_str() == .Some("POST")
+    assert sources.at(1)?.get("url")?.as_str() == .Some(shared.clone())
+    assert sources.at(2)?.is_null()
+    assert result.get("requestsFromUrl")?.as_str() == .Some(shared.clone())
+    for url in ["$base/gviz/tq?tqx=out:csv", "$base/export?format=csv", "https://docs.google.com/spreadsheets/d/e/id/pub?output=csv", "https://example.test/"] {
+        assert sheet_url(url) == url
+    }
+}
+
+@timeout(ms: 10000)
+test "Platform input ignores local files and schema defaults, normalizes Sheets and exposes raw bytes" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sys.Fs.write_atomic("INPUT.json", "{")?
+        std.sys.Fs.write_atomic("INPUT_SCHEMA.json", "{")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"sources":[{"requestsFromUrl":"https://docs.google.com/spreadsheets/d/id/edit"}]}"#)? }
+            let input = try actor.get_input()
+            let _ = server.join()?
+            assert input? == std.json.Value.parse(r#"{"sources":[{"requestsFromUrl":"https://docs.google.com/spreadsheets/d/id/gviz/tq?tqx=out:csv"}]}"#)?
+            let raw = fork { serve_request(listener, "200 OK", "hello")? }
+            let bytes = try actor.get_input_bytes()
+            let request = raw.join()?
+            assert request.starts_with("GET /v2/key-value-stores/kv/records/INPUT HTTP/1.1")
+            assert !std.text.ascii_lower_str(request).contains("authorization:")
+            assert std.text.from_utf8_lossy(bytes?) == "hello"
+        }
+    }
+}
