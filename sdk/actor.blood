@@ -1,0 +1,66 @@
+namespace apify_sdk
+
+/// One Actor run. Each push finishes before returning, so exit has nothing to flush.
+pub struct Actor {
+    priv client: Option<apify_client.ApifyClient>
+    priv directory: str
+    priv input_key: str
+    priv closed: bool = false
+}
+
+pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorError } {
+    let home = std.os.env("APIFY_IS_AT_HOME") ?? "0"
+    // apify run --input sets ACTOR_INPUT_KEY to __CLI_INPUT.
+    let key = std.os.env("ACTOR_INPUT_KEY") ?? (std.os.env("APIFY_INPUT_KEY") ?? "INPUT")
+    let directory = std.os.env("APIFY_LOCAL_STORAGE_DIR") ?? "storage"
+    init_actor(home, directory, key)?
+}
+
+priv fn init_actor(home: str, directory: str, key: str) -> Actor
+    needs { std.sys.Env } fails { apify_client.ActorError }
+{
+    let input_key = apify_client.storage_segment(key)?
+    if home == "1" || home == "true" {
+        return Actor { client: .Some(apify_client.ApifyClient.platform()?), directory: "", input_key }
+    }
+    if home != "0" && home != "false" { fail apify_client.ActorError { message: "Invalid APIFY_IS_AT_HOME" } }
+    if directory.is_empty() { fail apify_client.ActorError { message: "Missing local storage directory" } }
+    Actor { client: .None, directory: directory.clone(), input_key }
+}
+
+pub fn Actor.is_at_home(actor: Actor) -> bool {
+    actor.client is .Some(_)
+}
+
+priv fn ensure_open(actor: Actor) fails { apify_client.ActorError } {
+    if actor.closed { fail apify_client.ActorError { message: "Actor already exited" } }
+}
+
+pub fn Actor.get_input(actor: Actor) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.client is .Some(client) { return client.get_record(actor.input_key)? }
+    read_input(actor.directory, actor.input_key) catch {
+        std.sys.IoError { .. } => fail apify_client.ActorError { message: "Could not read local input" }
+        _ => ?
+    }
+}
+
+pub fn Actor.push_data(actor: Actor, item: std.json.Value)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if !(item is .Object { .. }) { fail apify_client.ActorError { message: "Expected a dataset object" } }
+    if actor.client is .Some(client) { return client.push_data(item)? }
+    append_item(actor.directory, item) catch {
+        _ => fail apify_client.ActorError { message: "Could not append to local dataset" }
+    }
+}
+
+pub fn Actor.exit(mut actor: Actor) {
+    actor.closed = true
+    actor.client = .None
+}

@@ -1,0 +1,107 @@
+namespace apify_sdk
+
+@derive(std.Json)
+priv struct RecordMetadata {
+    key: str
+    content_type: str
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.json.decode_bytes<T>(bytes) catch {
+        _ => fail apify_client.ActorError { message: "Invalid local JSON" }
+    }
+}
+
+/// A plain JSON file wins over an extensionless record with a metadata sidecar.
+/// Only open the selected record, even when other records in the store are corrupt.
+priv fn read_input(directory: str, key: str) -> std.json.Value
+    needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError }
+{
+    let folder = std.path.join(directory, "key_value_stores/default")
+    let path = std.path.join(folder, key)
+    if std.sys.Fs.exists("$path.json")? { return read_json<std.json.Value>("$path.json")? }
+    let metadata = "$path.__metadata__.json"
+    if key.starts_with("__RQ_STATE_") || !std.sys.Fs.exists(metadata)? || !std.sys.Fs.exists(path)? {
+        fail apify_client.ActorError { message: "Missing Actor input" }
+    }
+    let record = read_json<RecordMetadata>(metadata)?
+    if record.key != key { fail apify_client.ActorError { message: "Input key mismatch" } }
+    let mime = std.text.ascii_lower_str(record.content_type.split(";")[0].trim())
+    if mime == "application/json" { return read_json<std.json.Value>(path)? }
+    if mime == "application/x-none" { return .Null }
+    if mime.starts_with("text/") {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail apify_client.ActorError { message: "Invalid UTF-8 input" }
+            _ => ?
+        }
+        return .Str(text)
+    }
+    fail apify_client.ActorError { message: "Unsupported input content type" }
+}
+
+@derive(std.Json)
+priv struct DatasetMetadata {
+    id: str
+    name: Option<str>
+    accessed_at: str
+    created_at: str
+    modified_at: str
+    item_count: u64 = 0
+}
+
+priv fn random_id(path: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let id = ""
+    for _ in 0..17 {
+        let at = std.rand.below(62) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path)
+        }
+        id.push(letters[at..at + 1])
+    }
+    id
+}
+
+priv fn open_dataset(path: str) -> DatasetMetadata
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, apify_client.ActorError }
+{
+    let nanos = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%F %T.%N")
+    let now = "${nanos[0..nanos.len() - 3]}+00:00"
+    if std.sys.Fs.exists(path)? {
+        let old = read_json<DatasetMetadata>(path)?
+        return DatasetMetadata { accessed_at: now.clone(), modified_at: now, ..old }
+    }
+    DatasetMetadata { id: random_id(path)?, name: .None, accessed_at: now.clone(), created_at: now.clone(), modified_at: now }
+}
+
+/// A single writer appends after the highest numbered row. Count the files
+/// separately so a gap or stale metadata won't cause a row to be overwritten.
+priv fn append_item(directory: str, item: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, apify_client.ActorError }
+{
+    let folder = std.path.join(directory, "datasets/default")
+    std.sys.Fs.make_dir_all(folder)?
+    let path = std.path.join(folder, "__metadata__.json")
+    let metadata = open_dataset(path)?
+    let last: u64 = 0
+    metadata.item_count = 0
+    for entry in std.sys.Fs.list(folder)? {
+        let name = entry.name
+        if entry.kind != .File || !name.ends_with(".json") || name.len() < "000000001.json".len() { continue }
+        let number: Option<u64> = try std.num.parse_u64(name[0..name.len() - 5])
+        if number is .Some(index) {
+            if index > last { last = index }
+            metadata.item_count += 1
+        }
+    }
+    if last == u64.MAX { fail apify_client.ActorError { message: "Dataset index exhausted" } }
+    let digits = "${last + 1}"
+    let prefix = ""
+    for _ in digits.len()..9 { prefix.push("0") }
+    let row = std.path.join(folder, "$prefix$digits.json")
+    std.sys.Fs.write_atomic(row, std.json.encode_pretty(item))?
+    metadata.item_count += 1
+    std.sys.Fs.write_atomic(path, std.json.encode_pretty(metadata))?
+}

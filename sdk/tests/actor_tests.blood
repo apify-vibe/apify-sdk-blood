@@ -1,0 +1,93 @@
+namespace apify_sdk
+
+test "Actor appends after gaps, preserves storage identity on restart and rejects use after exit" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        assert !actor.is_at_home()
+        assert (try actor.get_input()) is .Err(_)
+        let store = "storage/key_value_stores/default"
+        let dataset = "storage/datasets/default"
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(dataset)?
+        std.sys.Fs.write_atomic("$store/INPUT.json", r#"{"title":"one"}"#)?
+        std.sys.Fs.write_atomic("$dataset/000000003.json", "{}")?
+        std.sys.Fs.write_atomic("$dataset/2024.json", "{}")?
+        let input = actor.get_input()?
+        assert input.get("title")?.as_str() == .Some("one")
+        assert (try actor.push_data(std.json.Value.Null)) is .Err(_)
+        actor.push_data(input)?
+        assert std.sys.Fs.read_text("$dataset/000000003.json")? == "{}"
+        assert read_json<std.json.Value>("$dataset/000000004.json")? == input
+        let first = read_json<DatasetMetadata>("$dataset/__metadata__.json")?
+        assert first.item_count == 2 && first.id.len() == 17
+        actor.exit()
+        actor.exit()
+        assert (try actor.get_input()) is .Err(_)
+        assert (try actor.push_data(input)) is .Err(_)
+        assert !std.sys.Fs.exists("$dataset/000000005.json")?
+
+        let next = Actor.init()?
+        next.push_data(input)?
+        next.exit()
+        assert read_json<std.json.Value>("$dataset/000000005.json")? == input
+        let second = read_json<DatasetMetadata>("$dataset/__metadata__.json")?
+        assert second.item_count == 3 && second.id == first.id && second.created_at == first.created_at
+    }
+}
+
+test "Actor rejects invalid settings and never falls back to local mode on platform configuration errors" {
+    provide { std.sys.Env.Empty } {
+        for home in ["1", "true", "yes", ""] {
+            assert (try init_actor(home, "storage", "INPUT")) is .Err(_)
+        }
+        assert (try init_actor("false", "", "INPUT")) is .Err(_)
+        for key in ["", "../other", "x?y", "x#y", "x%2Fy"] {
+            assert (try init_actor("0", "storage", key)) is .Err(_)
+        }
+    }
+}
+
+test "Actor honors a CLI key and reads only the selected local record" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = init_actor("false", "tmp", "__CLI_INPUT")?
+        let store = "tmp/key_value_stores/default"
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.write_atomic("$store/INPUT.json", "{}")?
+        std.sys.Fs.write_atomic("$store/other.__metadata__.json", "{")?
+        let path = "$store/__CLI_INPUT"
+        std.sys.Fs.write_atomic(path, "plain")?
+        std.sys.Fs.write_atomic("$path.__metadata__.json", r#"{"key":"__CLI_INPUT","content_type":"text/plain; charset=utf-8","size":5}"#)?
+        assert actor.get_input()?.as_str() == .Some("plain")
+        std.sys.Fs.write_atomic("$path.__metadata__.json", r#"{"key":"other","content_type":"text/plain"}"#)?
+        assert (try actor.get_input()) is .Err(_)
+        std.sys.Fs.write_atomic("$path.__metadata__.json", r#"{"key":"__CLI_INPUT","content_type":"application/json"}"#)?
+        std.sys.Fs.write_atomic(path, "42")?
+        assert actor.get_input()?.as_u64() == .Some(42)
+        std.sys.Fs.write_atomic("$path.json", "{")?
+        assert (try actor.get_input()) is .Err(_)
+        std.sys.Fs.write_atomic("$path.json", "7")?
+        assert actor.get_input()?.as_u64() == .Some(7)
+        actor.exit()
+    }
+}
+
+test "Actor refuses to append when the metadata is corrupt or the last index would overflow" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let dataset = "storage/datasets/default"
+        std.sys.Fs.make_dir_all(dataset)?
+        let row = std.json.Value.parse("{}")?
+        std.sys.Fs.write_atomic("$dataset/18446744073709551615.json", "{}")?
+        assert (try actor.push_data(row)) is .Err(_)
+        assert !std.sys.Fs.exists("$dataset/__metadata__.json")?
+        let second = init_actor("0", "another", "INPUT")?
+        let folder = "another/datasets/default"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("$folder/__metadata__.json", "{")?
+        assert (try second.push_data(row)) is .Err(_)
+        assert !std.sys.Fs.exists("$folder/000000001.json")?
+    }
+}

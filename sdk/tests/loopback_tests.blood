@@ -1,0 +1,55 @@
+namespace apify_sdk
+
+/// This fixture only handles a GET without a body or a POST of one flat JSON object.
+priv fn serve_request(listener: std.os.Fd, status: str, body: str) -> str
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buffer = std.bytes.Bytes.new()
+    let request = ""
+    while buffer.len() < 8192 && std.sys.Net.recv(peer, mut buffer)? > 0 {
+        request = buffer.to_str() ?? ""
+        if request.starts_with("GET ") && request.ends_with("\r\n\r\n") { break }
+        if request.starts_with("POST ") && request.ends_with("}") { break }
+    }
+    let size = body.len()
+    let headers = "Content-Type: application/json\r\nContent-Length: $size\r\nConnection: close"
+    std.sys.Net.send(peer, "HTTP/1.1 $status\r\n$headers\r\n\r\n$body")?
+    request
+}
+
+@timeout(ms: 10000)
+test "Actor reads and pushes over loopback and never falls back to local storage on API failure" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = apify_client.ApifyClient.loopback(std.sys.Net.local_port(listener)?)
+        let actor = Actor { client: .Some(client), directory: "storage", input_key: "INPUT" }
+        assert actor.is_at_home()
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"ok":true}"#)? }
+            let input = try actor.get_input()
+            let request = server.join()?
+            assert request.starts_with("GET /v2/key-value-stores/kv/records/INPUT HTTP/1.1")
+            assert !std.text.ascii_lower_str(request).contains("authorization:")
+            let item = input?
+            assert item == std.json.Value.parse(r#"{"ok":true}"#)?
+            let writer = fork { serve_request(listener, "201 Created", "{}")? }
+            let push = try actor.push_data(item)
+            let post = writer.join()?
+            let _ = push?
+            assert post.starts_with("POST /v2/datasets/ds/items HTTP/1.1")
+            assert !std.text.ascii_lower_str(post).contains("authorization:")
+            assert std.json.Value.parse(post.split("\r\n\r\n")[1])? == item
+            let unavailable = fork { serve_request(listener, "503 Service Unavailable", "{}")? }
+            let failed = try actor.push_data(item)
+            let _ = unavailable.join()?
+            assert failed is .Err(_)
+        }
+        actor.exit()
+        assert !std.sys.Fs.exists("storage")?
+        assert (try actor.get_input()) is .Err(_)
+    }
+}

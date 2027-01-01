@@ -1,0 +1,13 @@
+Apify Actor SDK in BLOOD
+
+This unofficial package started in Crawlee in BLOOD (Apache License 2.0).
+https://github.com/apify-vibe/crawlee-blood
+
+Apify API client for Rust (Apache License 2.0)
+https://github.com/apify/apify-client-rust
+Used as a reference for API resources and storage operations.
+
+Apify SDK for Rust provided Actor lifecycle ideas only.
+https://github.com/apify/apify-sdk-rs
+
+No Rust source code is included.
