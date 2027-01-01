@@ -30,6 +30,7 @@ fi
     -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash -ec '
         export HOME=/tmp/home
         install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood"
+        python3 -B scripts/sdk_coverage.py
         blood check --offline
         blood lint
         blood test --offline "$@"

@@ -1,0 +1,161 @@
+# SDK coverage
+
+We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify-sdk-js/tree/55382e5c967571b7c54612775dca08a6ff13d9f7/src) and [Apify SDK for Python at 523d6b0](https://github.com/apify/apify-sdk-python/tree/523d6b03de103d517dd9a93d12bbd29031daa8dd/src/apify). The [pinned inventory](../spec/sdk.json) groups overloads, static and instance forms, type exports and options with their operations. It covers the Actor API, supporting services, storage operations and optional request integrations.
+
+**147 of 147 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
+
+- BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
+- Use push_data_with_charging for automatic per-item tracking. The immutable push_data path writes without updating the in-memory counters. Restore flat pay-per-event prices, a finite budget and counts with load_charging, or supply prices and the remaining budget in millionths of a dollar. The manager returns a snapshot.
+- The SDK caps submissions at the affordable count, including zero, and reserves ambiguous requests until you reconcile them. Upstream SDKs can submit one extra item to trigger termination. Tier prices and sub-microdollar charges require application handling.
+- Request filters accept glob wildcards and bracketed BLOOD regular expressions. Save a request list position explicitly and restore it against the same source list.
+- The [Scrapy bridge](../integrations/scrapy/bridge.py) runs Python plugins in a Python process. The optional Scrapy suite checks registration, logging, the runner and a request round trip through a compiled BLOOD executable.
+
+| JavaScript feature | Python feature | Entry point | Status | Test suite |
+|---|---|---|---|---|
+| init | init | `Actor.init` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| main | context_manager | `Actor.main` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| exit | exit | `Actor.exit` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| fail | fail | `Actor.fail` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| exit | exit | `Actor.finish` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| initialized | - | `Actor.initialized` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| - | exit_code | `Actor.exit_code` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| - | status_message | `Actor.status_message` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| setStatusMessage | set_status_message | `Actor.set_status_message` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| configuration | configuration | `Actor.configuration` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| - | get_env | `Actor.get_env` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| isAtHome | is_at_home | `Actor.is_at_home` | done | [actor](../sdk/tests/actor_tests.blood) |
+| apifyClient | apify_client | `Actor.apify_client` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| newClient | new_client | `Actor.new_client` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| getDefaultInstance | - | `ActorContext.get_default_instance` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| setDefaultInstance | - | `ActorContext.set_default_instance` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| getCurrentRun | - | `Actor.get_current_run` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| abort | abort | `Actor.abort` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| resurrect | resurrect | `Actor.resurrect` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| addWebhook | add_webhook | `Actor.add_webhook` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| metamorph | metamorph | `Actor.metamorph` | done | [run](../sdk/tests/run_tests.blood) |
+| reboot | reboot | `Actor.reboot` | done | [run](../sdk/tests/run_tests.blood) |
+| start | start | `Actor.start` | done | [child](../sdk/tests/child_tests.blood) |
+| call | call | `Actor.call` | done | [child](../sdk/tests/child_tests.blood) |
+| startTask | start_task | `Actor.start_task` | done | [child](../sdk/tests/child_tests.blood) |
+| callTask | call_task | `Actor.call_task` | done | [child](../sdk/tests/child_tests.blood) |
+| childRuns | child_runs | `Actor.child_runs` | done | [child](../sdk/tests/child_tests.blood) |
+| on | on | `Actor.on` | done | [events](../sdk/tests/events_tests.blood) |
+| off | off | `Actor.off` | done | [events](../sdk/tests/events_tests.blood) |
+| eventManager | event_manager | `Actor.handle_event` | done | [events](../sdk/tests/events_tests.blood) |
+| PlatformEventManager | ApifyEventManager | `Actor.open_events` | done | [event_stream](../sdk/tests/event_stream_tests.blood) |
+| PlatformEventManager | ApifyEventManager | `Actor.read_events` | done | [event_stream](../sdk/tests/event_stream_tests.blood) |
+| persistState | persist_state | `Actor.tick` | done | [events](../sdk/tests/events_tests.blood) |
+| Server Actor readiness | Server Actor readiness | `Actor.serve_standby` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| Configuration.containerPort | Configuration.web_server_port | `Actor.standby_port` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| createProxyConfiguration | create_proxy_configuration | `Actor.create_proxy_configuration` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| proxyUrls | proxy_urls | `ProxyConfiguration.custom` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| groups | groups | `ProxyConfiguration.apify` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| newUrl | new_url | `ProxyConfiguration.new_url` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| newProxyInfo | new_proxy_info | `ProxyConfiguration.new_proxy_info` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| initialize | initialize | `ProxyConfiguration.initialize` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| charge | charge | `Actor.charge` | done | [charging](../sdk/tests/charging_tests.blood) |
+| ChargingManager.init | ChargingManager | `Actor.configure_charging` | done | [charging](../sdk/tests/charging_tests.blood) |
+| getChargingManager | get_charging_manager | `Actor.get_charging_manager` | done | [child](../sdk/tests/child_tests.blood) |
+| getPricingInfo | get_pricing_info | `Actor.get_pricing_info` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| getChargedEventCount | get_charged_event_count | `Actor.get_charged_event_count` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| calculateMaxEventChargeCountWithinLimit | calculate_max_event_charge_count_within_limit | `Actor.chargeable_within_limit` | done | [child](../sdk/tests/child_tests.blood) |
+| isEventChargeLimitReached | is_event_charge_limit_reached | `Actor.is_event_charge_limit_reached` | done | [child](../sdk/tests/child_tests.blood) |
+| getMaxTotalChargeUsd | get_max_total_charge_usd | `Actor.max_total_charge` | done | [child](../sdk/tests/child_tests.blood) |
+| - | calculate_total_charged_amount | `Actor.total_charged` | done | [child](../sdk/tests/child_tests.blood) |
+| pushData(eventName) | push_data(charged_event_name) | `Actor.push_data_with_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| getInput | get_input | `Actor.get_input` | done | [actor](../sdk/tests/actor_tests.blood) |
+| pushData | push_data | `Actor.push_data` | done | [actor](../sdk/tests/actor_tests.blood) |
+| openDataset | open_dataset | `Actor.open_dataset` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openKeyValueStore | open_key_value_store | `Actor.open_key_value_store` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openRequestQueue | open_request_queue | `Actor.open_request_queue` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getValue | get_value | `Actor.get_value` | done | [storage](../sdk/tests/storage_tests.blood) |
+| setValue | set_value | `Actor.set_value` | done | [storage](../sdk/tests/storage_tests.blood) |
+| useState | use_state | `Actor.use_state` | done | [storage](../sdk/tests/storage_tests.blood) |
+| Input schema constraints | Input schema constraints | `Actor.validate_input` | done | [schema](../sdk/tests/schema_tests.blood) |
+| getData | get_data | `Dataset.get_data` | done | [storage](../sdk/tests/storage_tests.blood) |
+| forEach | iterate_items | `Dataset.iterate_items` | done | [storage](../sdk/tests/storage_tests.blood) |
+| exportTo | export_to | `Dataset.export_to` | done | [storage](../sdk/tests/storage_tests.blood) |
+| pushData | push_data | `Dataset.push_data` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getValue | get_value | `KeyValueStore.get_value` | done | [storage](../sdk/tests/storage_tests.blood) |
+| setValue | set_value | `KeyValueStore.set_value` | done | [storage](../sdk/tests/storage_tests.blood) |
+| setValue | delete_value | `KeyValueStore.delete` | done | [storage](../sdk/tests/storage_tests.blood) |
+| forEachKey | iterate_keys | `KeyValueStore.list_keys` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getPublicUrl | get_public_url | `KeyValueStore.get_public_url` | done | [storage](../sdk/tests/storage_tests.blood) |
+| addRequest | add_request | `RequestQueue.add_request` | done | [storage](../sdk/tests/storage_tests.blood) |
+| fetchNextRequest | fetch_next_request | `RequestQueue.fetch_next_request` | done | [storage](../sdk/tests/storage_tests.blood) |
+| markRequestHandled | mark_request_as_handled | `RequestQueue.mark_request_handled` | done | [storage](../sdk/tests/storage_tests.blood) |
+| reclaimRequest | reclaim_request | `RequestQueue.reclaim_request` | done | [storage](../sdk/tests/storage_tests.blood) |
+| debug | debug | `Logger.debug` | done | [storage](../sdk/tests/storage_tests.blood) |
+| info | info | `Logger.info` | done | [storage](../sdk/tests/storage_tests.blood) |
+| warning | warning | `Logger.warning` | done | [storage](../sdk/tests/storage_tests.blood) |
+| error | error | `Logger.error` | done | [storage](../sdk/tests/storage_tests.blood) |
+| exception | exception | `Logger.exception` | done | [storage](../sdk/tests/storage_tests.blood) |
+| createTransformRequestFunction | - | `create_transform_request_function` | done | [request_loader](../sdk/tests/request_loader_tests.blood) |
+| - | ApifyRequestList.open | `ApifyRequestList.open` | done | [request_loader](../sdk/tests/request_loader_tests.blood) |
+| ActorInputError | Input retrieval errors | `Actor.get_input` | done | [input](../sdk/tests/input_tests.blood) |
+| getInput (binary) | get_input (binary) | `Actor.get_input_bytes` | done | [input](../sdk/tests/input_tests.blood) |
+| init (platform state) | init (platform state) | `Actor.prepare` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| init (local storage) | init (local storage) | `Actor.init_with_storage` | done | [storage](../sdk/tests/storage_tests.blood) |
+| purgeOnStart | purge_on_start | `Actor.purge_default_storages` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getGlobalConfiguration | Configuration | `Actor.configuration` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| log | log | `Actor.log` | done | [storage](../sdk/tests/storage_tests.blood) |
+| warningOnce | - | `Logger.warning_once` | done | [storage](../sdk/tests/storage_tests.blood) |
+| softFail | - | `Logger.soft_fail` | done | [storage](../sdk/tests/storage_tests.blood) |
+| perf | - | `Logger.perf` | done | [storage](../sdk/tests/storage_tests.blood) |
+| off(event) | off(event) | `Actor.off_event` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| gracefulShutdown | migrating and aborting handlers | `Actor.process_event` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| statusMessage | set_status_message | `Actor.process_event` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| PlatformEventManager dispatch | ApifyEventManager dispatch | `Actor.read_platform_event` | done | [event_stream](../sdk/tests/event_stream_tests.blood) |
+| trackChildRuns | child_runs | `Actor.configure_children` | done | [child](../sdk/tests/child_tests.blood) |
+| maxConcurrentChildRuns | max_concurrent_child_runs | `Actor.configure_children` | done | [child](../sdk/tests/child_tests.blood) |
+| autoMemoizeChildRuns | auto_memoize_child_runs | `Actor.configure_children` | done | [child](../sdk/tests/child_tests.blood) |
+| runName | run_name | `Actor.load_child_runs` | done | [child](../sdk/tests/child_tests.blood) |
+| childRuns persistence | child_runs persistence | `Actor.save_child_runs` | done | [child](../sdk/tests/child_tests.blood) |
+| abortWithParent | abort_with_parent | `Actor.abort_child_runs` | done | [child](../sdk/tests/child_tests.blood) |
+| Child run logs | redirected logs | `Actor.child_log` | done | [child](../sdk/tests/child_tests.blood) |
+| newUrlFunction | new_url_function | `Actor.create_proxy_configuration` | done | [lifecycle](../sdk/tests/lifecycle_tests.blood) |
+| subdivisionCode | subdivision_code | `ProxyConfiguration.apify` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| apifyProxyGroups / apifyProxyCountry / apifyProxySubdivision | proxy input | `Actor.proxy_from_input` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| calculateChargeableWithinLimit | compute_chargeable | `Actor.get_charging_manager` | done | [child](../sdk/tests/child_tests.blood) |
+| calculatePushDataLimit | compute_push_data_limit | `Actor.compute_push_data_limit` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| apify-default-dataset-item | apify-default-dataset-item | `Actor.push_data_with_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| isMultiTenant | is_multi_tenant | `Actor.restore_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| isInitialized / isPayPerEvent | pricing_model | `Actor.get_pricing_info` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| ChargingManager.init (run prices) | pricing_info | `Actor.load_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| chargedEventCounts | charged_event_counts | `Actor.restore_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| ChargingManager.teardown | charging state persistence | `Actor.teardown_charging` | done | [charging_state](../sdk/tests/charging_state_tests.blood) |
+| openDataset by ID | open_dataset by ID | `Actor.open_dataset_by_id` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openKeyValueStore by ID | open_key_value_store by ID | `Actor.open_key_value_store_by_id` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openRequestQueue by ID | open_request_queue by ID | `Actor.open_request_queue_by_id` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openDataset by alias | open_dataset by alias | `Actor.open_dataset_alias` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openKeyValueStore by alias | open_key_value_store by alias | `Actor.open_key_value_store_alias` | done | [storage](../sdk/tests/storage_tests.blood) |
+| openRequestQueue by alias | open_request_queue by alias | `Actor.open_request_queue_alias` | done | [storage](../sdk/tests/storage_tests.blood) |
+| Dataset.getInfo | Dataset.get_metadata | `Dataset.get_info` | done | [storage](../sdk/tests/storage_tests.blood) |
+| Dataset.drop | Dataset.drop | `Dataset.drop` | done | [storage](../sdk/tests/storage_tests.blood) |
+| KeyValueStore.getInfo | KeyValueStore.get_metadata | `KeyValueStore.get_info` | done | [storage](../sdk/tests/storage_tests.blood) |
+| KeyValueStore.drop | KeyValueStore.drop | `KeyValueStore.drop` | done | [storage](../sdk/tests/storage_tests.blood) |
+| KeyValueStore.recordExists | record_exists | `KeyValueStore.record_exists` | done | [storage](../sdk/tests/storage_tests.blood) |
+| KeyValueStore.getRecord | get_record | `KeyValueStore.get_record` | done | [storage](../sdk/tests/storage_tests.blood) |
+| KeyValueStore.setRecord | set_record | `KeyValueStore.set_record` | done | [storage](../sdk/tests/storage_tests.blood) |
+| RequestQueue.getInfo | RequestQueue.get_metadata | `RequestQueue.get_info` | done | [storage](../sdk/tests/storage_tests.blood) |
+| RequestQueue.drop | RequestQueue.drop | `RequestQueue.drop` | done | [storage](../sdk/tests/storage_tests.blood) |
+| addRequests | add_requests | `RequestQueue.add_requests` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getRequest | get_request | `RequestQueue.get_request` | done | [storage](../sdk/tests/storage_tests.blood) |
+| getRequestByUniqueKey | get_request_by_unique_key | `RequestQueue.get_request_by_unique_key` | done | [storage](../sdk/tests/storage_tests.blood) |
+| isEmpty | is_empty | `RequestQueue.is_empty` | done | [storage](../sdk/tests/storage_tests.blood) |
+| isFinished | is_finished | `RequestQueue.is_finished` | done | [storage](../sdk/tests/storage_tests.blood) |
+| globs and pseudoUrls | - | `RequestTransform.apply` | done | [request_loader](../sdk/tests/request_loader_tests.blood) |
+| - | ApifyRequestList.fetch_next_request | `ApifyRequestList.fetch_next_request` | done | [request_loader](../sdk/tests/request_loader_tests.blood) |
+| - | Request list checkpoints | `ApifyRequestList.save_state` | done | [storage](../sdk/tests/storage_tests.blood) |
+| - | Request list resumption | `ApifyRequestList.restore_state` | done | [storage](../sdk/tests/storage_tests.blood) |
+| - | scrapy.to_apify_request | `bridge.encode_request` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.to_scrapy_request | `bridge.decode_request` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | Scrapy request exchange | `scrapy_request` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.run_scrapy_actor | `bridge.run` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.initialize_logging | `bridge.run` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.apply_apify_settings | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.ApifyScheduler | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.ApifyHttpProxyMiddleware | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.ActorDatasetPushPipeline | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.ApifyCacheStorage | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |
+| - | scrapy.ApifyGracefulStopExtension | `bridge.settings` | done | [scrapy](../integrations/scrapy/test_bridge.py) |

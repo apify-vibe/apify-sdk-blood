@@ -55,7 +55,7 @@ test "events WebSocket delivers messages in order and signals migration before c
                 provide { tls.Unaudited } {
                     let socket = actor.open_events(local)?
                     defer socket.close(http.WsClose.normal(), 500)
-                    assert actor.read_events(mut socket, 1, 2000)? == 1
+                    assert actor.read_platform_event(mut socket, 2000)?
                     assert actor.event_state.as_str() == .Some("systemInfo ")
                     assert actor.read_events(mut socket, 1, 2000)? == 1
                     assert actor.read_events(mut socket, 1, 2000)? == 0
