@@ -71,9 +71,7 @@ pub fn RequestQueue.add_requests(queue: RequestQueue, actor: Actor, requests: [s
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
-    let ids: Vec<str> = []
-    for request in requests { ids.push(queue.add_request(actor, request)?) }
-    ids
+    queue.add_requests_batched(actor, requests)?
 }
 
 pub fn RequestQueue.get_request(queue: RequestQueue, actor: Actor, request_id: str) -> Option<std.json.Value>
@@ -112,6 +110,8 @@ priv fn next_available(queue: RequestQueue, actor: Actor, lock: bool, lock_secs:
         if !lock { return .Some(items[0].clone()) }
         // A locked head item omits headers, payload and user data. Preserve them on the next PUT.
         let id = storage_field(items[0], "id")?
+        // The server may renew an expired lock while the original consumer is still running.
+        if queue.leased.contains(id) { return .None }
         let .Some(full) = queue.get_request(actor, id)? else { return .None }
         if storage_field(full, "id")? != id { fail storage_error("Unexpected queue request ID") }
         if !(full.get("handledAt") ?? .Null).is_null() { return .None }
@@ -148,9 +148,9 @@ pub fn RequestQueue.is_finished(queue: RequestQueue, actor: Actor) -> bool
 {
     ensure_open(actor)?
     if !queue.leased.is_empty() { return false }
-    let count = queue.get_info(actor)?.get("pendingRequestCount") ?? .Null
-    let .Some(pending) = count.as_u64() else { fail storage_error("Missing pending request count") }
-    pending == 0
+    if queue.get_pending_count(actor)? != 0 { return false }
+    // The platform count can lag a successful insertion. Confirm an empty head as well.
+    !actor.is_at_home() || queue.is_empty(actor)?
 }
 
 priv fn finish_request(mut queue: RequestQueue, actor: Actor, request: std.json.Value, handled: bool, forefront: bool)
@@ -166,7 +166,12 @@ priv fn finish_request(mut queue: RequestQueue, actor: Actor, request: std.json.
         let path = "request-queues/${queue.id}/requests/$id"
         let query = "clientKey=${queue.client_key}&forefront=$forefront"
         let _ = sdk_data(actor, .Put, "$path?$query", .Some(updated))?
-        if !handled { check_storage_status(sdk_request(actor, .Delete, "$path/lock?$query")?)? }
+        // Once the update succeeds the consumer is done. A missing lock has already expired.
+        let _ = queue.leased.remove(id)
+        if !handled {
+            let response = sdk_request(actor, .Delete, "$path/lock?$query")?
+            if response.status != 404 { check_storage_status(response)? }
+        }
     } else {
         let entries = read_queue(actor, queue.id)?
         let index = for i in 0..entries.len() {
@@ -180,8 +185,8 @@ priv fn finish_request(mut queue: RequestQueue, actor: Actor, request: std.json.
         entries.push(QueueEntry { request: updated, handled })
         if forefront { entries.reverse() }
         save_entries(actor, queue.id, entries)?
+        let _ = queue.leased.remove(id)
     }
-    let _ = queue.leased.remove(id)
 }
 
 pub fn RequestQueue.mark_request_handled(mut queue: RequestQueue, actor: Actor, request: std.json.Value)

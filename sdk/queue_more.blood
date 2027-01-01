@@ -32,7 +32,7 @@ pub fn RequestQueue.check_readiness(queue: RequestQueue, actor: Actor) -> str
     fails { apify_client.ActorError, std.sys.IoError }
 {
     if !queue.is_empty(actor)? { return "ready" }
-    if queue.is_finished(actor)? { return "finished" }
+    if queue.leased.is_empty() && queue.get_pending_count(actor)? == 0 { return "finished" }
     "waiting"
 }
 
@@ -48,7 +48,7 @@ pub fn RequestQueue.record_pacing_signal(_queue: RequestQueue, _signal: std.json
     false
 }
 
-pub fn RequestQueue.extend_request_processing_time(queue: RequestQueue, actor: Actor, request: std.json.Value, seconds: u64) -> bool
+pub fn RequestQueue.extend_request_processing_time(mut queue: RequestQueue, actor: Actor, request: std.json.Value, seconds: u64) -> bool
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
@@ -60,7 +60,10 @@ pub fn RequestQueue.extend_request_processing_time(queue: RequestQueue, actor: A
     if !actor.is_at_home() { return true }
     let path = "request-queues/${queue.id}/requests/$id/lock?clientKey=${queue.client_key}&lockSecs=$seconds"
     let response = sdk_request(actor, .Put, path)?
-    if response.status == 404 || response.status == 409 { return false }
+    if response.status == 404 || response.status == 409 {
+        let _ = queue.leased.remove(id)
+        return false
+    }
     let data = checked_json(response)?.get("data") ?? .Null
     !storage_field(data, "lockExpiresAt")?.is_empty()
 }

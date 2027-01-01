@@ -15,6 +15,9 @@ priv fn request_url(item: std.json.Value, key: str) -> str fails { apify_client.
 priv fn with_request_url(source: std.json.Value, url: str) -> std.json.Value {
     let request = std.json.object()
     request.push("url", .Str(url.clone()))
+    // A source file may expand to many requests. Use each target URL as its default queue identity.
+    let key = source.get("uniqueKey") ?? std.json.Value.Str(url.clone())
+    request.push("uniqueKey", key)
     for key in ["method", "headers", "payload", "userData", "label"] {
         if (try source.get(key)) is .Ok(value) { request.push(key, value) }
     }

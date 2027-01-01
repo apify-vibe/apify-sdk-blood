@@ -86,7 +86,7 @@ test "platform queue batches report partial failures and extensions use the leas
             let server = fork { serve_request(listener, "404 Not Found", "{}")? }
             let result = try queue.extend_request_processing_time(actor, full, 90)
             let _ = server.join()?
-            assert result is .Ok(false)
+            assert result is .Ok(false) && queue.leased.is_empty()
         }
         scope {
             let server = fork {
@@ -103,6 +103,93 @@ test "platform queue batches report partial failures and extensions use the leas
             assert calls[1].starts_with("GET /v2/request-queues/rq/requests?limit=25 ")
             assert calls[2].starts_with("DELETE /v2/request-queues/rq/requests/batch ")
             assert calls[2].contains(r#"[{"id":"r1"}]"#)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "zero pending can lag the queue head and expired locks cannot redeliver outstanding work" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let queue = actor.open_request_queue()?
+        let head = r#"{"data":{"items":[{"id":"r1"}]}}"#
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "200 OK", r#"{"data":{"pendingRequestCount":0}}"#)?
+                serve_request(listener, "200 OK", head)?
+            }
+            let finished: Option<bool> = try queue.is_finished(actor)
+            let request = server.join()?
+            assert request.starts_with("GET /v2/request-queues/rq/head?")
+            assert finished == .Some(false)
+        }
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "201 Created", head)?
+                let _ = serve_request(listener, "200 OK", r#"{"data":{"id":"r1","url":"https://example.com/a","uniqueKey":"one"}}"#)?
+                serve_request(listener, "201 Created", head)?
+            }
+            let first: Option<Option<std.json.Value>> = try queue.fetch_next_request(actor)
+            let duplicate: Option<Option<std.json.Value>> = try queue.fetch_next_request(actor)
+            assert server.join()?.starts_with("POST /v2/request-queues/rq/head/lock?")
+            let request = first.get()?.get()?
+            assert duplicate == .Some(.None)
+            assert !queue.is_finished(actor)?
+            let reclaim = fork {
+                let _ = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
+                serve_request(listener, "404 Not Found", "{}")?
+            }
+            let result: Option<()> = try queue.reclaim_request(actor, request)
+            assert reclaim.join()?.starts_with("DELETE /v2/request-queues/rq/requests/r1/lock?")
+            assert result is .Some(_) && queue.leased.is_empty()
+            let stale: Option<()> = try queue.mark_request_handled(actor, request)
+            assert stale is .None
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "add_requests uses batches of 25 and preserves input order across shuffled results" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let queue = actor.open_request_queue()?
+        let rows: Vec<std.json.Value> = []
+        let processed: Vec<std.json.Value> = []
+        for i in 0..26 {
+            let item = std.json.object()
+            item.push("url", .Str("https://example.com/$i"))
+            item.push("uniqueKey", .Str("key$i"))
+            rows.push(item.finish())
+            let reply = std.json.object()
+            reply.push("uniqueKey", .Str("key$i"))
+            reply.push("requestId", .Str("r$i"))
+            processed.push(reply.finish())
+        }
+        rows.push(rows[0].clone())
+        let last = processed.remove(25)?
+        processed.reverse()
+        let first = std.json.encode(processed)
+        let second = last.encode()
+        scope {
+            let server = fork {
+                let a = serve_request(listener, "201 Created", "{\"data\":{\"processedRequests\":$first,\"unprocessedRequests\":[]}}")?
+                let b = serve_request(listener, "201 Created", "{\"data\":{\"processedRequests\":[$second],\"unprocessedRequests\":[]}}")?
+                [a, b]
+            }
+            let result: Option<Vec<str>> = try queue.add_requests(actor, rows)
+            let requests = server.join()?
+            let ids = result.get()?
+            assert ids.len() == 27 && ids[26] == "r0"
+            for i in 0..26 { assert ids[i] == "r$i" }
+            for request in requests { assert request.starts_with("POST /v2/request-queues/rq/requests/batch?") }
+            assert std.json.Value.parse(requests[0].split("\r\n\r\n")[1])?.len() == 25
+            assert std.json.Value.parse(requests[1].split("\r\n\r\n")[1])?.len() == 1
         }
     }
 }

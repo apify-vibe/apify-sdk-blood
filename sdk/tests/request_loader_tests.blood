@@ -7,7 +7,7 @@ test "Request lists preserve direct and remote fields and resume from a saved cu
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let json = r#"[{"requestsFromUrl":"http://127.0.0.1:PORT/links","method":"POST","payload":"value","userData":{"id":1}},{"url":"https://direct.test/page"}]"#
+        let json = r#"[{"requestsFromUrl":"http://127.0.0.1:PORT/links","method":"POST","payload":"value","userData":{"id":1}},{"url":"https://direct.test/page","uniqueKey":"custom"}]"#
         let sources = std.json.Value.parse(json.replace("PORT", "$port"))?
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             scope {
@@ -19,12 +19,14 @@ test "Request lists preserve direct and remote fields and resume from a saved cu
                 assert list.requests.len() == 3 && list.position() == 0
                 let assert .Some(first) = list.fetch_next_request()
                 assert first.get("url")?.as_str() == .Some("https://direct.test/page")
+                assert first.get("uniqueKey")?.as_str() == .Some("custom")
                 let saved = list.position()
                 let assert .Some(item) = list.fetch_next_request()
                 assert item.get("method")?.as_str() == .Some("POST")
                 assert item.get("payload")?.as_str() == .Some("value")
                 assert item.get("userData")?.get("id")?.as_u64() == .Some(1)
                 assert item.get("url")?.as_str() == .Some("https://one.test/a")
+                assert item.get("uniqueKey")?.as_str() == .Some("https://one.test/a")
                 list.resume(saved)?
                 assert list.fetch_next_request() == .Some(item.clone())
                 assert (try list.resume(4)) is .Err(_)
