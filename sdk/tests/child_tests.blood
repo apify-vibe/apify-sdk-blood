@@ -1,0 +1,129 @@
+namespace apify_sdk
+
+@timeout(ms: 10000)
+test "Actor and task starts return immediately and calls poll until the run stops" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let running = r#"{"data":{"id":"child","status":"RUNNING"}}"#
+        let done = r#"{"data":{"id":"child","status":"SUCCEEDED"}}"#
+        let input = std.json.Value.parse(r#"{"value":1}"#)?
+        let options = ChildOptions {}
+        options.query.insert("build", "alpha&x")
+        assert (try actor.start("../other")) is .Err(_)
+        scope {
+            let start = fork { serve_request(listener, "201 Created", running)? }
+            let started_actor = try actor.start("owner.name/other", input, options)
+            let request = start.join()?
+            let _ = started_actor?
+            assert request.starts_with("POST /v2/actors/owner.name~other/runs?build=alpha%26x HTTP")
+            assert std.json.Value.parse(request.split("\r\n\r\n")[1])? == input
+            let task = fork { serve_request(listener, "201 Created", running)? }
+            let started_task = try actor.start_task("task1", input)
+            assert task.join()?.starts_with("POST /v2/actor-tasks/task1/runs HTTP")
+            let _ = started_task?
+            let actor_server = fork {
+                let started = serve_request(listener, "201 Created", running)?
+                let poll = serve_request(listener, "200 OK", done)?
+                [started, poll]
+            }
+            let actor_run = try actor.call("actor1", input)
+            let actor_pair = actor_server.join()?
+            assert actor_pair[0].starts_with("POST /v2/actors/actor1/runs HTTP")
+            assert actor_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=60 HTTP")
+            assert actor_run?.get("status")?.as_str() == .Some("SUCCEEDED")
+            let task_server = fork {
+                let started = serve_request(listener, "201 Created", running)?
+                let poll = serve_request(listener, "200 OK", done)?
+                [started, poll]
+            }
+            let task_run = try actor.call_task("task1", input)
+            let task_pair = task_server.join()?
+            assert task_pair[0].starts_with("POST /v2/actor-tasks/task1/runs HTTP")
+            assert task_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=60 HTTP")
+            assert task_run?.get("status")?.as_str() == .Some("SUCCEEDED")
+            let children = actor.child_runs()
+            assert children.len() == 4 && children[3].status == "SUCCEEDED"
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Named children survive restarts, reject changed input and abort with the parent" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let actor = Actor.loopback(port)
+        let running = r#"{"data":{"id":"child","status":"RUNNING"}}"#
+        let options = ChildOptions { run_name: .Some("first"), abort_with_parent: true }
+        scope {
+            let server = fork {
+                let read = serve_request(listener, "404 Not Found", "{}")?
+                let start = serve_request(listener, "201 Created", running)?
+                let write = serve_request(listener, "201 Created", "{}")?
+                [read, start, write]
+            }
+            let created = try actor.start("other", .Null, options)
+            let seen = server.join()?
+            let _ = created?
+            assert seen[0].starts_with("GET /v2/key-value-stores/kv/records/BLOOD_CHILD_RUNS HTTP")
+            assert seen[1].starts_with("POST /v2/actors/other/runs HTTP")
+            assert seen[2].starts_with("PUT /v2/key-value-stores/kv/records/BLOOD_CHILD_RUNS HTTP")
+            let record = seen[2].split("\r\n\r\n")[1].clone()
+            let restored = Actor.loopback(port)
+            let reuse = fork {
+                let _ = serve_request(listener, "200 OK", record)?
+                let read = serve_request(listener, "200 OK", running)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                read
+            }
+            let resumed = try restored.start("other", .Null, options)
+            assert reuse.join()?.starts_with("GET /v2/actor-runs/child HTTP")
+            let _ = resumed?
+            assert (try restored.start("other", .Bool(true), options)) is .Err(_)
+            assert restored.child_runs().len() == 1
+            let abort = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"child","status":"ABORTED"}}"#)? }
+            let finished = try restored.finish()
+            assert abort.join()?.starts_with("POST /v2/actor-runs/child/abort?gracefully=true HTTP")
+            assert finished? == 0
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "Charged pushes validate before billing and keep ambiguous reservations out of confirmed totals" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_charging(7, fixture_prices(3))?
+        assert (try actor.push_charged_data([.Null], "page", "invalid")) is .Err(_)
+        assert actor.max_total_charge() == 7 && actor.chargeable_within_limit("page")? == 2
+        scope {
+            let down = fork { serve_request(listener, "503 Unavailable", "{}")? }
+            assert (try actor.charge("page", 1, "failed")) is .Err(_)
+            let _ = down.join()?
+            assert actor.total_charged() == 0 && actor.compute_push_data_limit("page", 2)? == 1
+            let json = std.json.Value.parse(r#"{"name":"first"}"#)?
+            let server = fork {
+                let charge = serve_request(listener, "201 Created", "{}")?
+                let write = serve_request(listener, "201 Created", "{}")?
+                [charge, write]
+            }
+            let result = try actor.push_charged_data([json.clone(), json.clone()], "page", "second")
+            let pair = server.join()?
+            assert result?.charged_count == 1 && actor.is_event_charge_limit_reached("page")?
+            assert pair[0].starts_with("POST /v2/actor-runs/run1/charge HTTP") && pair[0].contains("\"count\":1")
+            assert pair[1].starts_with("POST /v2/datasets/ds/items HTTP") && pair[1].contains("first")
+            let manager = actor.get_charging_manager()
+            assert manager.pricing.configured && manager.pricing.prices.get_cloned_str("page") == .Some(3)
+            assert manager.confirmed_microusd == 3 && manager.remaining_microusd == 1
+            assert actor.get_charged_event_count("page") == 1 && manager.chargeable.get_cloned_str("page") == .Some(0)
+        }
+    }
+}

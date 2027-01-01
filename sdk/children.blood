@@ -1,0 +1,200 @@
+namespace apify_sdk
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ChildRun {
+    pub run_id: str
+    pub status: str
+    pub abort_with_parent: bool
+    pub run_name: Option<str> = .None
+    pub checksum: Option<str> = .None
+}
+
+pub struct ChildOptions {
+    pub run_name: Option<str> = .None
+    pub abort_with_parent: bool = false
+    pub query: Map<str, str> = Map.new()
+    pub webhooks: Option<std.json.Value> = .None
+    /// None waits for a terminal state. A zero wait returns the last known state.
+    pub wait_secs: Option<u64> = .None
+}
+
+pub fn Actor.child_runs(actor: Actor) -> Vec<ChildRun> { actor.children.clone() }
+
+priv fn start_path(task: bool, target: str, options: ChildOptions) -> str fails { apify_client.ActorError } {
+    let parts = target.replace("/", "~").split("~")
+    let id = if parts.len() == 2 {
+        let owner = parts[0]
+        if !target.starts_with("~") { let _ = apify_client.storage_segment(owner.replace(".", ""))? }
+        let name = apify_client.storage_segment(parts[1])?
+        "$owner~$name"
+    } else { apify_client.storage_segment(target)? }
+    let path = if task { "actor-tasks/$id/runs" } else { "actors/$id/runs" }
+    let separator = "?"
+    let count: u64 = 0
+    // Stable ordering makes the input fingerprint independent of map iteration order.
+    for key in ["timeout", "memory", "maxItems", "maxTotalChargeUsd", "restartOnError", "build", "forcePermissionLevel"] {
+        if options.query.get_cloned_str(key) is .Some(value) {
+            if task && key == "forcePermissionLevel" { fail apify_client.ActorError { message: "Invalid task option" } }
+            path.push("$separator$key=")
+            std.url.encode_component(mut path, value)
+            separator = "&"
+            count += 1
+        }
+    }
+    if count != options.query.len() { fail apify_client.ActorError { message: "Unexpected run option" } }
+    if options.webhooks is .Some(hooks) {
+        if !hooks.is_array() { fail apify_client.ActorError { message: "Expected a webhook array" } }
+        path.push("${separator}webhooks=")
+        std.url.encode_component(mut path, std.enc.base64_str(hooks.encode(), .Standard))
+    }
+    path
+}
+
+priv fn child_index(actor: Actor, name: str) -> Option<u64> {
+    for i in 0..actor.children.len() {
+        if actor.children[i].run_name is .Some(stored) && stored == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn child_status(run: std.json.Value, expected_id: str) -> str fails { apify_client.ActorError } {
+    let id = (run.get("id") ?? .Null).as_str() ?? ""
+    let status = (run.get("status") ?? .Null).as_str() ?? ""
+    if id != expected_id || status.is_empty() { fail apify_client.ActorError { message: "Invalid child run response" } }
+    status
+}
+
+priv fn active_child(status: str) -> bool {
+    status == "RUNNING" || status == "READY" || status == "TIMING-OUT" || status == "ABORTING"
+}
+
+priv const REGISTRY_KEY: str = "BLOOD_CHILD_RUNS"
+
+/// One writer per run. A failed registry read must never trigger a replacement run.
+pub fn Actor.load_child_runs(mut actor: Actor)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if actor.children_loaded { return }
+    let store = if actor.loopback_port is .Some(_) { "kv" } else {
+        apify_client.storage_segment(std.os.env("ACTOR_DEFAULT_KEY_VALUE_STORE_ID") ?? (std.os.env("APIFY_DEFAULT_KEY_VALUE_STORE_ID") ?? ""))?
+    }
+    let response = sdk_request(actor, .Get, "key-value-stores/$store/records/$REGISTRY_KEY")?
+    if response.status != 404 {
+        if !response.is_ok() { fail apify_client.ActorError { message: "Could not read child registry" } }
+        let .Ok(records) = try response.json<Vec<ChildRun>>() else { fail apify_client.ActorError { message: "Invalid child registry" } }
+        for record in records {
+            let _ = apify_client.storage_segment(record.run_id)?
+            if record.run_name is .None && !record.abort_with_parent { fail apify_client.ActorError { message: "Invalid child record" } }
+        }
+        for record in records { actor.children.push(record.clone()) }
+    }
+    actor.children_loaded = true
+}
+
+pub fn Actor.save_child_runs(actor: Actor)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if !actor.children_loaded { return }
+    let records = [child.clone() for child in actor.children if child.run_name is .Some(_) || child.abort_with_parent]
+    let .Ok(value) = try std.json.Value.parse(std.json.encode(records)) else {
+        fail apify_client.ActorError { message: "Could not serialize child registry" }
+    }
+    actor.apify_client()?.set_record(REGISTRY_KEY, value)?
+}
+
+priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.Value, options: ChildOptions, wait: bool) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if actor.events.finished { fail apify_client.ActorError { message: "Cannot start children during shutdown" } }
+    let path = start_path(task, target, options)?
+    let checksum = std.enc.hex_str(std.crypto.sha256("$path\n${input.encode()}"))
+    let persistent = options.run_name is .Some(_) || options.abort_with_parent
+    if options.run_name is .Some(name) && name.trim().is_empty() {
+        fail apify_client.ActorError { message: "Empty child run name" }
+    }
+    if persistent { actor.load_child_runs()? }
+    let existing: Option<u64> = if options.run_name is .Some(name) { child_index(actor, name) } else { .None }
+    let index = existing ?? actor.children.len()
+    let run = if existing is .Some(i) {
+        if actor.children[i].checksum != .Some(checksum.clone()) {
+            fail apify_client.ActorError { message: "Named child parameters changed" }
+        }
+        let id = actor.children[i].run_id.clone()
+        let current = actor.apify_client()?.run(id).get()?
+        actor.children[i].status = child_status(current, id)?
+        if options.abort_with_parent { actor.children[i].abort_with_parent = true }
+        current
+    } else {
+        let started = sdk_data(actor, .Post, path, .Some(input.clone()))?
+        let id = apify_client.storage_segment((started.get("id") ?? .Null).as_str() ?? "")?
+        let status = child_status(started, id)?
+        actor.children.push(ChildRun { run_id: id, status, run_name: options.run_name.clone(),
+            abort_with_parent: options.abort_with_parent, checksum: .Some(checksum.clone()) })
+        started
+    }
+    if persistent { actor.save_child_runs()? }
+    if !wait { return run }
+    let id = actor.children[index].run_id.clone()
+    let start = std.sys.Clock.now()
+    while active_child(actor.children[index].status) {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
+        let limit = options.wait_secs ?? u64.MAX
+        if elapsed >= limit { break }
+        let duration = std.num.min(60u64, limit - elapsed)
+        run = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=$duration")?
+        actor.children[index].status = child_status(run, id)?
+        actor.tick()?
+    }
+    if persistent { actor.save_child_runs()? }
+    run
+}
+
+pub fn Actor.abort_child_runs(mut actor: Actor)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let failed = false
+    for i in 0..actor.children.len() {
+        if !actor.children[i].abort_with_parent || !active_child(actor.children[i].status) { continue }
+        let id = actor.children[i].run_id.clone()
+        if (try actor.abort(id, true)) is .Ok(run) {
+            actor.children[i].status = child_status(run, id)?
+        } else { failed = true }
+    }
+    if failed { fail apify_client.ActorError { message: "Could not abort all child runs" } }
+}
+
+pub fn Actor.start(mut actor: Actor, target: str, input: std.json.Value = .Null, options: ChildOptions = ChildOptions {}) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    start_child(mut actor, false, target, input, options, false)?
+}
+
+pub fn Actor.call(mut actor: Actor, target: str, input: std.json.Value = .Null, options: ChildOptions = ChildOptions {}) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    start_child(mut actor, false, target, input, options, true)?
+}
+
+pub fn Actor.start_task(mut actor: Actor, target: str, input: std.json.Value = .Null, options: ChildOptions = ChildOptions {}) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    start_child(mut actor, true, target, input, options, false)?
+}
+
+pub fn Actor.call_task(mut actor: Actor, target: str, input: std.json.Value = .Null, options: ChildOptions = ChildOptions {}) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    start_child(mut actor, true, target, input, options, true)?
+}

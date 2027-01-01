@@ -1,0 +1,178 @@
+namespace apify_sdk
+
+/// Configuration deliberately omits secrets. Use the platform client for authenticated calls.
+pub struct Configuration {
+    pub is_at_home: bool
+    pub storage_dir: str
+    pub input_key: str
+    pub run_id: str
+    pub variables: Map<str, str>
+}
+
+pub fn Actor.get_env() -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for key in ["ACTOR_ID", "ACTOR_RUN_ID", "ACTOR_TASK_ID", "ACTOR_BUILD_ID", "ACTOR_BUILD_NUMBER",
+                "ACTOR_BUILD_TAGS", "ACTOR_FULL_NAME", "ACTOR_INPUT_KEY", "ACTOR_MEMORY_MBYTES",
+                "ACTOR_DEFAULT_DATASET_ID", "ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "ACTOR_DEFAULT_REQUEST_QUEUE_ID",
+                "ACTOR_WEB_SERVER_PORT", "ACTOR_STANDBY_PORT", "ACTOR_WEB_SERVER_URL", "ACTOR_STANDBY_URL",
+                "ACTOR_STARTED_AT", "ACTOR_TIMEOUT_AT", "ACTOR_PERMISSION_LEVEL", "ACTOR_MAX_PAID_DATASET_ITEMS",
+                "ACTOR_MAX_TOTAL_CHARGE_USD", "ACTOR_TEST_PAY_PER_EVENT", "ACTOR_STORAGES_JSON",
+                "APIFY_USER_ID", "APIFY_USER_IS_PAYING", "APIFY_LOCAL_STORAGE_DIR", "APIFY_IS_AT_HOME",
+                "APIFY_LOG_LEVEL", "APIFY_LOG_FORMAT", "APIFY_META_ORIGIN", "APIFY_DEDICATED_CPUS",
+                "APIFY_HEADLESS", "APIFY_DEFAULT_BROWSER_PATH", "APIFY_PERSIST_STATE_INTERVAL_MILLIS",
+                "APIFY_SYSTEM_INFO_INTERVAL_MILLIS", "APIFY_PURGE_ON_START", "APIFY_PERSIST_STORAGE"] {
+        if (try std.os.env(key)) is .Ok(value) { env.insert(key.clone(), value.clone()) }
+    }
+    env
+}
+
+pub fn Actor.configuration(actor: Actor) -> Configuration needs { std.sys.Env } {
+    Configuration { is_at_home: actor.is_at_home(), storage_dir: actor.directory.clone(),
+        input_key: actor.input_key.clone(), run_id: actor.run_id.clone(), variables: Actor.get_env() }
+}
+
+pub fn Actor.initialized(actor: Actor) -> bool { !actor.closed }
+pub fn Actor.exit_code(actor: Actor) -> u8 { actor.final_code }
+pub fn Actor.status_message(actor: Actor) -> Option<str> { actor.message.clone() }
+
+pub fn Actor.apify_client(actor: Actor) -> apify_client.ApifyClient fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Expected a platform client" } }
+    client.clone()
+}
+
+pub fn Actor.new_client() -> apify_client.ApifyClient needs { std.sys.Env } fails { apify_client.ActorError } {
+    apify_client.ApifyClient.platform()?
+}
+
+/// Supply an initialized handle directly instead of relying on a global singleton.
+pub struct ActorContext {
+    priv current: Actor
+}
+
+pub fn ActorContext.new(move actor: Actor) -> ActorContext { ActorContext { current: actor } }
+
+pub fn ActorContext.set_default_instance(mut context: ActorContext, move actor: Actor) {
+    context.current.exit()
+    context.current = actor
+}
+
+pub fn ActorContext.get_default_instance(mut context: ActorContext, operation: fn(mut Actor) -> ()) {
+    operation(mut context.current)
+}
+
+pub fn Actor.set_status_message(mut actor: Actor, message: str, terminal: bool = false)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.client is .Some(client) {
+        ensure_run(actor)?
+        let update = std.json.object()
+        update.push("statusMessage", .Str(message.clone()))
+        update.push("isStatusMessageTerminal", .Bool(terminal))
+        let _ = client.run(actor.run_id).update(update.finish())?
+    }
+    actor.message = .Some(message.clone())
+}
+
+/// The application owns the process. Return this code from its entry point.
+pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if actor.closed { return actor.final_code }
+    actor.final_code = code
+    defer actor.exit()
+    if !actor.migrating { actor.abort_child_runs()? }
+    if message is .Some(text) { actor.set_status_message(text, true)? }
+    code
+}
+
+pub fn Actor.fail(mut actor: Actor, message: str, code: u8 = 1) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    actor.finish(std.num.max(code, 1u8), .Some(message.clone()))?
+}
+
+/// A returned error sets the user-function failure code. The run always receives its exit event.
+pub fn Actor.main(work: (mut Actor) -> Result<(), apify_client.ActorError>) -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let actor = Actor.init()?
+    let outcome = work(mut actor)
+    if outcome is .Err(_) { return actor.finish(91)? }
+    actor.finish()?
+}
+
+pub fn Actor.get_current_run(actor: Actor) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    actor.apify_client()?.run(actor.run_id).get()?
+}
+
+pub fn Actor.abort(actor: Actor, run_id: str = "", gracefully: bool = false, message: Option<str> = .None) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let client = actor.apify_client()?
+    let id = if run_id.is_empty() { actor.run_id.clone() } else { run_id.clone() }
+    if message is .Some(value) {
+        let update = std.json.object()
+        update.push("statusMessage", .Str(value.clone()))
+        update.push("isStatusMessageTerminal", .Bool(true))
+        let _ = client.run(id).update(update.finish())?
+    }
+    client.run(id).abort(gracefully)?
+}
+
+pub fn Actor.resurrect(actor: Actor, run_id: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    actor.apify_client()?.run(run_id).resurrect()?
+}
+
+pub struct Webhook {
+    pub event_types: Vec<str>
+    pub request_url: str
+    pub payload_template: Option<str> = .None
+    pub headers_template: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+    pub description: Option<str> = .None
+    pub do_not_retry: bool = false
+    pub ignore_ssl_errors: bool = false
+    pub should_interpolate_strings: bool = false
+}
+
+pub fn Actor.add_webhook(actor: Actor, webhook: Webhook) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_run(actor)?
+    if webhook.event_types.is_empty() || (try http.parse_url(webhook.request_url)) is .Err(_) {
+        fail apify_client.ActorError { message: "Expected webhook events and an HTTP URL" }
+    }
+    let body = std.json.object()
+    let condition = std.json.object()
+    condition.push("actorRunId", .Str(actor.run_id.clone()))
+    body.push("condition", condition.finish())
+    body.push("isAdHoc", .Bool(true))
+    body.push("requestUrl", .Str(webhook.request_url.clone()))
+    let types = std.json.Value.parse(std.json.encode(webhook.event_types)) catch {
+        _ => fail apify_client.ActorError { message: "Invalid webhook event types" }
+    }
+    body.push("eventTypes", types)
+    if webhook.payload_template is .Some(value) { body.push("payloadTemplate", .Str(value.clone())) }
+    if webhook.headers_template is .Some(value) { body.push("headersTemplate", .Str(value.clone())) }
+    if webhook.idempotency_key is .Some(value) { body.push("idempotencyKey", .Str(value.clone())) }
+    if webhook.description is .Some(value) { body.push("description", .Str(value.clone())) }
+    body.push("doNotRetry", .Bool(webhook.do_not_retry))
+    body.push("ignoreSslErrors", .Bool(webhook.ignore_ssl_errors))
+    body.push("shouldInterpolateStrings", .Bool(webhook.should_interpolate_strings))
+    actor.apify_client()?.create_webhook(body.finish())?
+}

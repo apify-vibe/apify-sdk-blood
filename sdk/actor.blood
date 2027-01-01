@@ -8,6 +8,11 @@ pub struct Actor {
     priv closed: bool = false
     priv run_id: str = ""
     priv loopback_port: Option<u16> = .None
+    priv children: Vec<ChildRun> = []
+    priv children_loaded: bool = false
+    priv migrating: bool = false
+    priv final_code: u8 = 0
+    priv message: Option<str> = .None
     priv billing: ChargeBudget = ChargeBudget {}
     priv events: EventRegistry = EventRegistry {}
     /// State shared by synchronous event handlers. Persist it explicitly if needed.
@@ -70,6 +75,7 @@ pub fn Actor.push_data(actor: Actor, item: std.json.Value)
 pub fn Actor.exit(mut actor: Actor) {
     if actor.closed { return }
     finish_events(mut actor, false)
+    emit_event(mut actor, ActorEvent { name: "exit" })
     close_actor(mut actor)
 }
 

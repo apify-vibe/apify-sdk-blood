@@ -2,6 +2,7 @@ namespace apify_sdk
 
 /// This object and returned URLs can contain credentials. Never log either.
 pub struct ProxyConfiguration {
+    priv generator: Option<fn(Option<str>) -> str> = .None
     priv urls: Vec<str> = []
     priv next: u64 = 0
     priv sessions: Map<str, u64> = Map.new()
@@ -76,6 +77,11 @@ pub fn ProxyConfiguration.new_url(mut proxy: ProxyConfiguration, session_id: Opt
     if session_id is .Some(id) && (id.len() > 50 || !valid_proxy_part(id, true)) {
         fail apify_client.ActorError { message: "Invalid proxy session ID" }
     }
+    if proxy.generator is .Some(generate) {
+        let url = generate(session_id)
+        let _ = ProxyConfiguration.custom([url.clone()])?
+        return url.clone()
+    }
     if !proxy.urls.is_empty() {
         if session_id is .Some(id) {
             if proxy.sessions.get_cloned_str(id) is .Some(slot) { return proxy.urls[slot].clone() }
@@ -98,4 +104,70 @@ pub fn ProxyConfiguration.new_url(mut proxy: ProxyConfiguration, session_id: Opt
     }
     if user.is_empty() { user = "auto" }
     "http://$user:${proxy.authority}"
+}
+
+pub struct ProxyOptions {
+    pub urls: Vec<str> = []
+    pub groups: Vec<str> = []
+    pub country_code: str = ""
+    pub generator: Option<fn(Option<str>) -> str> = .None
+}
+
+/// Constructor validation runs locally. Access checks are optional and use the caller's transport.
+pub fn ProxyConfiguration.initialize(proxy: ProxyConfiguration, check_access: Option<fn(str) -> bool> = .None) -> bool
+    fails { apify_client.ActorError }
+{
+    if proxy.urls.is_empty() && proxy.authority.is_empty() && proxy.generator is .None {
+        fail apify_client.ActorError { message: "Empty proxy configuration" }
+    }
+    if check_access is .Some(probe) {
+        let copy = proxy.clone()
+        return probe(copy.new_url()?)
+    }
+    true
+}
+
+pub fn Actor.create_proxy_configuration(actor: Actor, options: ProxyOptions = ProxyOptions {}) -> ProxyConfiguration
+    needs { std.sys.Env } fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if !options.urls.is_empty() || options.generator is .Some(_) {
+        if !options.groups.is_empty() || !options.country_code.is_empty() || (!options.urls.is_empty() && options.generator is .Some(_)) {
+            fail apify_client.ActorError { message: "Use a single proxy source" }
+        }
+        if options.generator is .Some(callback) { return ProxyConfiguration { generator: .Some(callback) } }
+        return ProxyConfiguration.custom(options.urls.clone())?
+    }
+    ProxyConfiguration.apify(options.groups, options.country_code)?
+}
+
+/// Contains credentials. Keep this value out of logs.
+pub struct ProxyInfo {
+    pub url: str
+    pub hostname: str
+    pub port: u16
+    pub username: str
+    pub password: str
+    pub session_id: Option<str>
+    pub groups: Vec<str>
+    pub country_code: str
+}
+
+pub fn ProxyConfiguration.new_proxy_info(mut proxy: ProxyConfiguration, session_id: Option<str> = .None) -> ProxyInfo
+    fails { apify_client.ActorError }
+{
+    let url = proxy.new_url(session_id)?
+    let .Ok(parsed) = try std.url.parse(url) else { fail apify_client.ActorError { message: "Invalid proxy URL" } }
+    let username = ""
+    let password = ""
+    std.url.decode_component(parsed.username(), mut username) catch {
+        _ => fail apify_client.ActorError { message: "Invalid proxy username" }
+    }
+    std.url.decode_component(parsed.password(), mut password) catch {
+        _ => fail apify_client.ActorError { message: "Invalid proxy password" }
+    }
+    let groups = [part.clone() for part in proxy.groups.split("+") if !part.is_empty()]
+    let default_port = if parsed.scheme == "https" { 443u16 } else { 80u16 }
+    ProxyInfo { url, hostname: parsed.host.clone(), port: parsed.port ?? default_port, username, password,
+        groups, session_id: session_id.clone(), country_code: proxy.country.clone() }
 }

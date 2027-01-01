@@ -65,7 +65,7 @@ priv fn finish_events(mut actor: Actor, migrating: bool) {
     if actor.events.finished { return }
     persist_event(mut actor, migrating)
     actor.events.finished = true
-    actor.events.listeners = []
+    actor.events.listeners.retain { listener => listener.name == "exit" }
 }
 
 /// Call from a work loop. A long pause causes a single notification on the next tick.
@@ -91,6 +91,7 @@ pub fn Actor.handle_event(mut actor: Actor, json: str) fails { apify_client.Acto
     }
     emit_event(mut actor, event)
     if event.name == "migrating" || event.name == "aborting" {
+        actor.migrating = event.name == "migrating"
         finish_events(mut actor, event.name == "migrating")
     }
 }

@@ -1,0 +1,51 @@
+namespace apify_sdk
+
+@timeout(ms: 10000)
+test "Request lists preserve direct and remote fields and resume from a saved cursor" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let json = r#"[{"requestsFromUrl":"http://127.0.0.1:PORT/links","method":"POST","payload":"value","userData":{"id":1}},{"url":"https://direct.test/page"}]"#
+        let sources = std.json.Value.parse(json.replace("PORT", "$port"))?
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            scope {
+                let reader = fork { serve_request(listener, "200 OK", "a,https://one.test/a,https://two.test/b\n")? }
+                let loaded = try ApifyRequestList.open(sources)
+                let request = reader.join()?
+                assert request.starts_with("GET /links HTTP")
+                let list = loaded?
+                assert list.requests.len() == 3 && list.position() == 0
+                let assert .Some(first) = list.fetch_next_request()
+                assert first.get("url")?.as_str() == .Some("https://direct.test/page")
+                let saved = list.position()
+                let assert .Some(item) = list.fetch_next_request()
+                assert item.get("method")?.as_str() == .Some("POST")
+                assert item.get("payload")?.as_str() == .Some("value")
+                assert item.get("userData")?.get("id")?.as_u64() == .Some(1)
+                assert item.get("url")?.as_str() == .Some("https://one.test/a")
+                list.resume(saved)?
+                assert list.fetch_next_request() == .Some(item.clone())
+                assert (try list.resume(4)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "URL filters apply one glob before pseudo URL options and preserve unmatched fields" {
+    let source = std.json.Value.parse(r#"{"url":"https://EXAMPLE.test/a/1","userData":{"old":true},"custom":2}"#)?
+    let filters = std.json.Value.parse(r#"{"globs":[{"glob":"https://example.test/**","userData":{"new":true},"label":"A"}],"pseudoUrls":[{"purl":"https://example.test/[.*]","label":"B"}]}"#)?
+    let transform = create_transform_request_function(filters)?
+    let assert .Some(item) = transform.apply(source)?
+    assert item.get("label")?.as_str() == .Some("A")
+    assert item.get("userData")? == std.json.Value.parse(r#"{"new":true}"#)?
+    assert item.get("custom")?.as_u64() == .Some(2)
+    assert transform.apply(std.json.Value.parse(r#"{"url":"https://other.test/"}"#)?)? is .None
+    let pseudo = create_transform_request_function(std.json.Value.parse(r#"{"pseudoUrls":["https://example.test/a/[[0-9]+]"]}"#)?)?
+    assert pseudo.apply(source)? is .Some(_)
+    let all = create_transform_request_function(std.json.Value.parse("{}")?)?
+    assert all.apply(source)? == .Some(source.clone())
+    let invalid = std.json.Value.parse(r#"{"pseudoUrls":["bad["]}"#)?
+    assert (try create_transform_request_function(invalid)) is .Err(_)
+}
