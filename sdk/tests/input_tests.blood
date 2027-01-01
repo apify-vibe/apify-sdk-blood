@@ -100,3 +100,22 @@ test "Platform input ignores local files and schema defaults, normalizes Sheets 
         }
     }
 }
+
+test "startup purge preserves both the default and CLI input records with metadata" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs } {
+        std.sim.Env.set_var("ACTOR_INPUT_KEY", "__CLI_INPUT")
+        let folder = "storage/key_value_stores/default"
+        std.sys.Fs.make_dir_all(folder)?
+        for key in ["INPUT", "__CLI_INPUT", "INPUT_backup"] {
+            for suffix in ["", ".json", ".__metadata__.json"] {
+                std.sys.Fs.write_atomic("$folder/$key$suffix", key)?
+            }
+        }
+        let _ = Actor.init_with_storage()?
+        for suffix in ["", ".json", ".__metadata__.json"] {
+            assert std.sys.Fs.read_text("$folder/INPUT$suffix")? == "INPUT"
+            assert std.sys.Fs.read_text("$folder/__CLI_INPUT$suffix")? == "__CLI_INPUT"
+            assert !std.sys.Fs.exists("$folder/INPUT_backup$suffix")?
+        }
+    }
+}

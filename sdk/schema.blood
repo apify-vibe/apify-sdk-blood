@@ -32,6 +32,7 @@ priv fn validate_value(value: std.json.Value, schema: std.json.Value, path: str,
     fails { apify_client.ActorError }
 {
     if depth > 64 || !schema.is_object() { fail invalid_field(path, "Invalid schema or nesting limit") }
+    if value.is_null() && (schema.get("nullable") ?? .Null) == .Bool(true) { return }
     if (try schema.get("type")) is .Ok(kind) {
         let ok = matches_type(value, kind.as_str() ?? "")
         if kind is .List { items } {
