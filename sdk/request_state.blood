@@ -34,6 +34,10 @@ pub fn Actor.init_with_storage() -> Actor
     actor
 }
 
+priv fn input_record_file(name: str, key: str) -> bool {
+    name == key || name == "$key.json" || name == "$key.__metadata__.json"
+}
+
 /// Startup purge is local only. Leave input and all named storage directories in place.
 pub fn Actor.purge_default_storages(mut actor: Actor)
     needs { std.sys.Fs } fails { apify_client.ActorError, std.sys.IoError }
@@ -47,7 +51,7 @@ pub fn Actor.purge_default_storages(mut actor: Actor)
         for entry in std.sys.Fs.list(folder)? {
             let name = entry.name
             if entry.kind != .File { continue }
-            if collection == "key_value_stores" && (name == key || name == "$key.json" || name == "$key.__metadata__.json") { continue }
+            if collection == "key_value_stores" && (input_record_file(name, "INPUT") || input_record_file(name, key)) { continue }
             std.sys.Fs.remove(std.path.join(folder, name))?
         }
     }

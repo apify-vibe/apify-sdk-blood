@@ -16,3 +16,16 @@ test "Actor validates nested inputs, bounds, enums, patterns and Unicode lengths
         assert (try actor.validate_input(.Null, schema)) is .Err(_)
     }
 }
+
+test "nullable accepts explicit null while keeping required and non-null constraints" {
+    provide { std.sys.Env.Empty } {
+        let actor = Actor.init()?
+        let schema = std.json.Value.parse(r#"{"type":"object","required":["n"],"properties":{"n":{"type":"integer","minimum":1,"nullable":true},"s":{"type":"string","nullable":false}}}"#)?
+        actor.validate_input(std.json.Value.parse(r#"{"n":null}"#)?, schema)?
+        actor.validate_input(std.json.Value.parse(r#"{"n":1}"#)?, schema)?
+        for raw in ["{}", r#"{"n":0}"#, r#"{"n":"1"}"#, r#"{"n":null,"s":null}"#] {
+            let item = std.json.Value.parse(raw)?
+            assert (try actor.validate_input(item, schema)) is .Err(_)
+        }
+    }
+}
