@@ -1,0 +1,101 @@
+namespace apify_sdk
+
+priv fn add_row(previous: std.json.Value, row: std.json.Value, index: u64) -> std.json.Value {
+    let count = previous.as_u64() ?? ((previous.get("n") ?? .Null).as_u64() ?? 0)
+    std.json.Value.from_u64(count + ((row.get("n") ?? .Null).as_u64() ?? 0) + index)
+}
+
+test "dataset windows preserve absolute entry indexes and relative callback indexes" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset("orders")?
+        let seed = std.json.Value.from_u64(10)
+        assert data.reduce(actor, add_row)? is .None
+        assert data.reduce(actor, add_row, .Some(seed.clone()))? == .Some(seed.clone())
+        data.push_data(actor, std.json.Value.parse(r#"[{"n":1},{"n":2},{"n":4}]"#)?)?
+        assert data.values(actor, 1, 0)?.is_empty()
+        assert data.values(actor, 1)? == data.get_data(actor, 1)?
+        assert data.export(actor)? == data.get_data(actor)?
+        let entries = data.entries(actor, 1, 1)?
+        assert entries.len() == 1 && entries[0].0 == 1
+        assert entries[0].1.get("n")?.as_u64() == .Some(2)
+        let mapped = data.map(actor, { row, i => std.json.Value.from_u64(((row.get("n") ?? .Null).as_u64() ?? 0) + i) }, 1)?
+        assert mapped == [std.json.Value.from_u64(2), std.json.Value.from_u64(5)]
+        let all = data.reduce(actor, add_row)?
+        let selected = data.reduce(actor, add_row, .Some(seed.clone()), 1, 2)?
+        assert all == .Some(std.json.Value.from_u64(10))
+        assert selected == .Some(std.json.Value.from_u64(17))
+    }
+}
+
+test "CSV exports quote fields and optionally collect columns, JSON retains objects" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset("records")?
+        let store = actor.open_key_value_store("exports")?
+        data.export_to_csv(actor, store, "empty")?
+        assert store.get_record(actor, "empty")?.get()?.data.is_empty()
+        let rows = std.json.Value.parse(r#"[{"a,b":"a\"b\nc","n":1},{"n":2,"extra":{"k":"v"}}]"#)?
+        data.push_data(actor, rows)?
+        data.export_to_json(actor, store, "json")?
+        assert store.get_value(actor, "json")? == .Some(rows.clone())
+        data.export_to_csv(actor, store, "csv")?
+        let csv = store.get_record(actor, "csv")?.get()?
+        assert csv.content_type == "text/csv"
+        assert std.text.from_utf8_lossy(csv.data) == "\"a,b\",n\n\"a\"\"b\nc\",1\n,2\n"
+        data.export_to_csv(actor, store, "csv", true)?
+        let full = store.get_record(actor, "csv")?.get()?
+        assert std.text.from_utf8_lossy(full.data) == "\"a,b\",n,extra\n\"a\"\"b\nc\",1,\n,2,\"{\"\"k\"\":\"\"v\"\"}\"\n"
+    }
+}
+
+test "purge keeps the dataset identity and sibling datasets, and rejects platform handles" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset("orders")?
+        let sibling = actor.open_dataset("sibling")?
+        let row = std.json.Value.parse(r#"{"n":1}"#)?
+        data.push_data(actor, row)?
+        sibling.push_data(actor, row)?
+        let path = std.path.join(actor.directory, "datasets/orders/__metadata__.json")
+        let before = read_json<DatasetMetadata>(path)?
+        data.purge(actor)?
+        let after = read_json<DatasetMetadata>(path)?
+        assert before.id == after.id && after.item_count == 0
+        assert data.values(actor)?.is_empty() && sibling.values(actor)?.len() == 1
+        data.push_data(actor, row)?
+        assert data.values(actor)? == [row.clone()]
+        let remote = Actor.loopback(1)
+        let platform = remote.open_dataset()?
+        let failed: Option<()> = try platform.purge(remote)
+        assert failed is .None
+    }
+}
+
+@timeout(ms: 20000)
+test "dataset pages continue after short platform replies and stop at the requested limit" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let data = actor.open_dataset_by_id("orders")?
+        scope {
+            let server = fork {
+                let first = serve_request(listener, "200 OK", r#"[{"n":4}]"#)?
+                let next = serve_request(listener, "200 OK", r#"[{"n":5}]"#)?
+                [first, next]
+            }
+            let result: Option<Vec<(u64, std.json.Value)>> = try data.entries(actor, 4, 2)
+            let calls = server.join()?
+            let entries = result.get()?
+            assert calls[0].starts_with("GET /v2/datasets/orders/items?offset=4&limit=2 ")
+            assert calls[1].starts_with("GET /v2/datasets/orders/items?offset=5&limit=1 ")
+            assert entries.len() == 2 && entries[0].0 == 4 && entries[1].0 == 5
+            assert entries[1].1.get("n")?.as_u64() == .Some(5)
+        }
+    }
+}
