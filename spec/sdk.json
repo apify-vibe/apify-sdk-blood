@@ -170,6 +170,17 @@
     ["extendRequestProcessingTime","-","RequestQueue.extend_request_processing_time","queue_more"],
     ["purge","purge","RequestQueue.purge","queue_more"],
     ["setExpectedRequestProcessingTime","-","RequestQueue.set_expected_request_processing_time","queue_more"],
-    ["recordPacingSignal","-","RequestQueue.record_pacing_signal","queue_more"]
+    ["recordPacingSignal","-","RequestQueue.record_pacing_signal","queue_more"],
+    ["Dataset.getData(options)","Dataset.get_data(options)","Dataset.get_page","dataset_query"],
+    ["Dataset.forEach(options)","Dataset.iterate_items(options)","Dataset.iterate_query","dataset_query"],
+    ["Dataset.export(options)","Dataset.list_items(options)","Dataset.list_items","dataset_query"],
+    ["Dataset.stats","-","Dataset.stats","usage"],
+    ["KeyValueStore.stats","-","KeyValueStore.stats","usage"],
+    ["RequestQueue.stats","-","RequestQueue.stats","usage"],
+    ["aborting","aborting","Actor.is_aborting","lifecycle"],
+    ["ACTOR_TEST_PAY_PER_EVENT","ACTOR_TEST_PAY_PER_EVENT","Actor.init","charging_state"],
+    ["eventChargeLimitReached","event_charge_limit_reached","Actor.charge","charging"],
+    ["chargeableWithinLimit","chargeable_within_limit","Actor.charge","charging"],
+    ["childRuns persistence","child_runs persistence","Actor.child_save_pending","child"]
   ]
 }

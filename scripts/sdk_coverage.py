@@ -9,7 +9,7 @@ import re
 import sys
 
 
-PIN = "6fdcda2a1e346d8dbe6fe24e389a1d658649a02bfd77136f348a71d2f2271822"
+PIN = "a5e8c1b01b598b381ebc0757fd3cb35f14f03a1089c3de06d6975e6bd9e480f6"
 
 
 def without_comments(source: str) -> str:
@@ -79,8 +79,11 @@ We compared [Apify SDK for JavaScript at {js[:7]}](https://github.com/apify/apif
 **{len(rows) - len(missing)} of {len(rows)} mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
 
 - BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
-- Use push_data_with_charging for automatic per-item tracking. The immutable push_data path writes without updating the in-memory counters. Restore flat pay-per-event prices, a finite budget and counts with load_charging, or supply prices and the remaining budget in millionths of a dollar. The manager returns a snapshot.
-- The SDK caps submissions at the affordable count, including zero, and reserves ambiguous requests until you reconcile them. Upstream SDKs can submit one extra item to trigger termination. Tier prices and sub-microdollar charges require application handling.
+- Once you load pricing, Actor and Dataset writes reserve the full cost of default dataset items. Use `push_data_with_charging` to submit just the affordable prefix and bill a named event after the write succeeds.
+- A missing spending limit permits charges up to the integer maximum. An explicit zero blocks paid events, as in Python. JavaScript treats zero as unlimited. The SDK supports flat prices to six decimal places and refuses explicit tier-priced charges. A local test event costs one simulated dollar.
+- Use `child_save_pending` after a start. If true, retry `save_child_runs` with the same handle. Retrying an unnamed start could launch another paid run. The SDK uses the current platform credentials for child operations.
+- The SDK expects strict JSON and leaves encrypted input fields untouched. It does not reconnect event sockets or retry API operations automatically. The proxy access check needs a callback. Custom proxy URLs rotate in a single list.
+- Storage counters track calls per handle. Named dataset views require platform storage. The transport limits response size to 8 MiB. Keep dataset batches below 9 MB and split large reads into smaller pages. Public record URLs are unsigned.
 - Request filters accept glob wildcards and bracketed BLOOD regular expressions. Save a request list position explicitly and restore it against the same source list.
 - The [Scrapy bridge](../integrations/scrapy/bridge.py) runs Python plugins in a Python process. The optional Scrapy suite checks registration, logging, the runner and a request round trip through a compiled BLOOD executable.
 

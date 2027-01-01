@@ -43,9 +43,11 @@ Use `get_input_bytes()` for binary input. Local JSON input supports top-level sc
 
 Open the default dataset with `actor.open_dataset()?` or pass a name. Use `open_dataset_by_id` for an ID and `open_dataset_alias` for a run-scoped alias. Key-value stores and request queues follow the same naming pattern. Unnamed aliases use the default key-value store to survive restarts. Use one writer for local storage and alias registration.
 
-Pass the Actor handle to each storage operation. For example, `dataset.push_data(actor, rows)?` accepts one object or an array of objects. Use `store.set_record` for bytes with a content type. Setting a JSON value to null deletes the key. `actor.use_state` saves each callback's result synchronously.
+Pass the Actor handle to each storage operation. For example, `dataset.push_data(mut actor, rows)?` accepts one object or an array of objects. Use `store.set_record` for bytes with a content type. Setting a JSON value to null deletes the key. `actor.use_state` saves each callback's result synchronously.
 
 A platform queue locks one request at a time and reads its full record before returning it. Mark the request handled or reclaim it before the lock expires. The local queue uses a single-writer JSON file and remembers active leases in memory. Reopening the queue makes unfinished work available again. Request lists can save and restore their position against the same resolved sources.
+
+Use `dataset.get_page(actor, query)` to select, omit, flatten or unwind fields. Named views require the platform. Each dataset, key-value store and queue handle exposes a `stats()` snapshot. Reopening storage starts new counters.
 
 ## Events
 
@@ -55,6 +57,12 @@ Call `actor.tick()?` in your work loop to emit `persistState` every 60 seconds, 
 
 `actor.handle_event(json)?` accepts one [platform event](https://docs.apify.com/actors/development/programming-interface/system-events). `actor.open_events(config)?` connects to `ACTOR_EVENTS_WEBSOCKET_URL`. Keep this socket open across batches. Call `actor.read_events(mut socket, max_events, timeout_ms)?` to dispatch a bounded batch and call `tick()` while waiting. The caller must close the socket with `defer socket.close(http.WsClose.normal(), 500)` under `tls.Unaudited`. BLOOD's default `http.WsDialConfig` refuses plaintext and private addresses. No background listener or automatic reconnection runs.
 
+On graceful abort, `actor.is_aborting()` becomes true. Stop taking new work, settle completed work and call `actor.finish()?`. Finishing stops linked children even after a migration notice. A successful reboot closes the handle and leaves the children running.
+
+## Child runs
+
+Use a stable run name for work that must survive a restart. If the registry write fails after a successful start, the SDK returns the run and sets `actor.child_save_pending()`. Retry `actor.save_child_runs()?` on that handle. Starting again without a name can launch a second paid run. A call polls for at most 20 seconds per request.
+
 ## Proxy URLs
 
 `apify_sdk.ProxyConfiguration.custom(urls)?` takes a list of HTTP or HTTPS proxy URLs. Call `config.new_url()?` for round-robin selection or `config.new_url(.Some("session1"))?` to reuse an endpoint. The configuration remembers each session for its lifetime.
@@ -63,9 +71,11 @@ Call `actor.tick()?` in your work loop to emit `persistState` every 60 seconds, 
 
 ## Charges and run transitions
 
-These operations require an active platform Actor with `ACTOR_RUN_ID`. Tests exercise them against a local stub only.
+Call `actor.prepare()?` before writing platform data to restore child runs, prices and event counts. `Actor.main` does this for you. A missing spending limit allows up to `u64.MAX` microdollars. An explicit zero permits only free events. Default dataset writes reserve their full cost before submission. `push_data_with_charging` can submit a smaller batch and charge an explicit event.
 
-1. For pay-per-event runs, call `actor.configure_charging(remaining_microusd, prices)?` once. Supply the available budget and a `Map<str, u64>` of positive event prices in millionths of a US dollar. The [charge endpoint](https://docs.apify.com/api/v2/post-charge-run) does not enforce the user's budget. Account for earlier charges and other spending yourself.
+For offline testing, set `ACTOR_TEST_PAY_PER_EVENT=true` and optionally `ACTOR_MAX_TOTAL_CHARGE_USD`. The SDK simulates one dollar per named event in memory. Ordinary local runs store the data and charge nothing.
+
+1. To configure a budget manually instead of loading prices, call `actor.configure_charging(remaining_microusd, prices)?` once. Supply the available budget and a `Map<str, u64>` of positive event prices in millionths of a US dollar. The [charge endpoint](https://docs.apify.com/api/v2/post-charge-run) does not enforce the user's budget. Account for earlier charges and other spending yourself.
 2. Call `actor.charge(event_name, count, idempotency_key, request_id)?` with a unique key for each batch across the run. Supply a request ID for multi-tenant Server Actors. Work only on the returned `charged_count` units, which can be fewer than requested or zero. `actor.remaining_microusd()` includes the effect of pending reservations.
 3. Use a single writer. Before submitting, durably record the key and planned cost. The SDK reserves both before sending and keeps the reservation on error because the outcome may be unknown. It never retries automatically. The idempotency key expires after **three minutes**. After a failure or restart, reconcile the run's charges before resuming. In-memory reservations and keys disappear on restart. Reusing an expired key can double-charge the user.
 
