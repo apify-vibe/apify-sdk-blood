@@ -55,7 +55,7 @@ Use `actor.on(name, handler)?` to subscribe and `actor.off(id)` to unsubscribe. 
 
 Call `actor.tick()?` in your work loop to emit `persistState` every 60 seconds, starting from the first subscription. A long pause produces one notification on the next tick. A migration or graceful abort triggers a final notification, with `isMigrating` set only for migration. Otherwise, `exit()` sends the final notification.
 
-`actor.handle_event(json)?` accepts one [platform event](https://docs.apify.com/actors/development/programming-interface/system-events). `actor.open_events(config)?` connects to `ACTOR_EVENTS_WEBSOCKET_URL`. Keep this socket open across batches. Call `actor.read_events(mut socket, max_events, timeout_ms)?` to dispatch a bounded batch and call `tick()` while waiting. The caller must close the socket with `defer socket.close(http.WsClose.normal(), 500)` under `tls.Unaudited`. BLOOD's default `http.WsDialConfig` refuses plaintext and private addresses. No background listener or automatic reconnection runs.
+`actor.handle_event(json)?` accepts one [platform event](https://docs.apify.com/actors/development/programming-interface/system-events). `actor.open_events(config)?` connects to `ACTOR_EVENTS_WEBSOCKET_URL`. Keep this socket open across batches. Call `actor.read_events(mut socket, max_events, timeout_ms)?` to dispatch a bounded batch and call `tick()` while waiting. The caller must close the socket with `defer socket.close(http.WsClose.normal(), 500)` under `tls.Unaudited`. BLOOD's default `http.WsDialConfig` refuses plaintext and private addresses. For a single listening session with reconnects, use `actor.listen_events(config, max_events, timeout_ms, max_reconnects)?`. It owns the socket, processes status and migration events and closes the socket on return. Use `read_events` when you need to keep unread frames between batches.
 
 On graceful abort, `actor.is_aborting()` becomes true. Stop taking new work, settle completed work and call `actor.finish()?`. Finishing stops linked children even after a migration notice. A successful reboot closes the handle and leaves the children running.
 
@@ -63,11 +63,19 @@ On graceful abort, `actor.is_aborting()` becomes true. Stop taking new work, set
 
 Use a stable run name for work that must survive a restart. If the registry write fails after a successful start, the SDK returns the run and sets `actor.child_save_pending()`. Retry `actor.save_child_runs()?` on that handle. Starting again without a name can launch a second paid run. A call polls for at most 20 seconds per request.
 
+Use `ChildOptions.raw_input` with a `StorageRecord` for bytes and a content type. Leave the JSON argument null. Set `timeout` to `inherit` in the query to use the parent’s remaining time. Without a parent deadline the SDK omits this option. Resurrection also accepts build, memory, maxItems, maxTotalChargeUsd and restartOnError.
+
+For a named child, `abort_with_parent: .None` preserves the previous setting and `.Some(false)` unlinks it. Set `replace_deleted` only if a 404 for a named run should start a new paid run. The default is false.
+
+Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK GET requests up to five times. The default is zero. A Retry-After header leaves scheduling to the caller. Writes and direct client calls keep their own behavior.
+
 ## Proxy URLs
 
 `apify_sdk.ProxyConfiguration.custom(urls)?` takes a list of HTTP or HTTPS proxy URLs. Call `config.new_url()?` for round-robin selection or `config.new_url(.Some("session1"))?` to reuse an endpoint. The configuration remembers each session for its lifetime.
 
 `apify_sdk.ProxyConfiguration.apify(groups, country_code)?` builds [Apify Proxy](https://docs.apify.com/proxy) URLs using the run's proxy hostname, port and password. Pass an empty list and an empty country code for automatic selection. This supports two-letter countries and [session IDs](https://docs.apify.com/sdk/python/reference/class/ProxyConfiguration) of up to 50 letters, digits, dots, underscores or tildes. URLs can contain credentials. Keep them out of logs. The caller supplies the URL to a proxy-capable transport.
+
+Use `ProxyConfiguration.tiered(urls)?` to group custom URLs by tier. Pass a zero-based tier to `new_proxy_info(tier, session_id)?`. Each tier rotates independently and keeps its own session assignments.
 
 ## Charges and run transitions
 

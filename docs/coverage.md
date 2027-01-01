@@ -2,13 +2,13 @@
 
 We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify-sdk-js/tree/55382e5c967571b7c54612775dca08a6ff13d9f7/src) and [Apify SDK for Python at 523d6b0](https://github.com/apify/apify-sdk-python/tree/523d6b03de103d517dd9a93d12bbd29031daa8dd/src/apify). The [pinned inventory](../spec/sdk.json) groups overloads, static and instance forms, type exports and options with their operations. It covers the Actor API, supporting services, storage operations and optional request integrations.
 
-**180 of 180 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
+**191 of 191 mappings implemented.** A done row means the entry point exists and links to a test suite for the feature area. The guard checks the pinned digest, public declarations, matching calls in test sources and the generated table. The test suites check behavior. A row does not guarantee identical defaults, errors, third-party APIs or live platform behavior.
 
 - BLOOD uses explicit handles and callbacks. Call tick while doing work, close the event socket yourself, and use finish for child cleanup. Named children require a trusted default store with one writer.
 - Once you load pricing, Actor and Dataset writes reserve the full cost of default dataset items. Use `push_data_with_charging` to submit just the affordable prefix and bill a named event after the write succeeds.
 - A missing spending limit permits charges up to the integer maximum. An explicit zero blocks paid events, as in Python. JavaScript treats zero as unlimited. The SDK supports flat prices to six decimal places and refuses explicit tier-priced charges. A local test event costs one simulated dollar.
-- Use `child_save_pending` after a start. If true, retry `save_child_runs` with the same handle. Retrying an unnamed start could launch another paid run. The SDK uses the current platform credentials for child operations.
-- The SDK expects strict JSON and leaves encrypted input fields untouched. It does not reconnect event sockets or retry API operations automatically. The proxy access check needs a callback. Custom proxy URLs rotate in a single list.
+- Use `child_save_pending` after a start. If true, retry `save_child_runs` with the same handle. Retrying an unnamed start could launch another paid run. The SDK uses the current platform credentials for child operations. Read child logs explicitly. Metamorph accepts JSON. After a successful reboot or metamorph request, the SDK closes the handle and returns control to the caller.
+- The SDK expects strict JSON and leaves encrypted input fields untouched. Use `listen_events` for bounded reconnection and `set_read_retries` for transient GET responses in the SDK transport. The proxy access check needs a callback. Select proxy tiers explicitly.
 - Storage counters track calls per handle. Named dataset views require platform storage. The transport limits response size to 8 MiB. Keep dataset batches below 9 MB and split large reads into smaller pages. Public record URLs are unsigned.
 - Request filters accept glob wildcards and bracketed BLOOD regular expressions. Save a request list position explicitly and restore it against the same source list.
 - The [Scrapy bridge](../integrations/scrapy/bridge.py) runs Python plugins in a Python process. The optional Scrapy suite checks registration, logging, the runner and a request round trip through a compiled BLOOD executable.
@@ -195,3 +195,14 @@ We compared [Apify SDK for JavaScript at 55382e5](https://github.com/apify/apify
 | eventChargeLimitReached | event_charge_limit_reached | `Actor.charge` | done | [charging](../sdk/tests/charging_tests.blood) |
 | chargeableWithinLimit | chargeable_within_limit | `Actor.charge` | done | [charging](../sdk/tests/charging_tests.blood) |
 | childRuns persistence | child_runs persistence | `Actor.child_save_pending` | done | [child](../sdk/tests/child_tests.blood) |
+| PlatformEventManager reconnect | ApifyEventManager reconnect | `Actor.listen_events` | done | [event_stream](../sdk/tests/event_stream_tests.blood) |
+| - | tiered_proxy_urls | `ProxyConfiguration.tiered` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| - | new_proxy_info(proxy_tier) | `TieredProxy.new_proxy_info` | done | [proxy](../sdk/tests/proxy_tests.blood) |
+| maxRetries (SDK reads) | max_retries (SDK reads) | `Actor.set_read_retries` | done | [loopback](../sdk/tests/loopback_tests.blood) |
+| timeout inherit | timeout inherit | `Actor.start` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| resurrect(options) | resurrect(options) | `Actor.resurrect` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| abortWithParent (reuse) | abort_with_parent (reuse) | `Actor.start` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| - | call(content_type) | `Actor.call` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| - | start(content_type) | `Actor.start` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| - | call_task(content_type) | `Actor.call_task` | done | [child_options](../sdk/tests/child_options_tests.blood) |
+| - | start_task(content_type) | `Actor.start_task` | done | [child_options](../sdk/tests/child_options_tests.blood) |

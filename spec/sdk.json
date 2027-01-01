@@ -181,6 +181,17 @@
     ["ACTOR_TEST_PAY_PER_EVENT","ACTOR_TEST_PAY_PER_EVENT","Actor.init","charging_state"],
     ["eventChargeLimitReached","event_charge_limit_reached","Actor.charge","charging"],
     ["chargeableWithinLimit","chargeable_within_limit","Actor.charge","charging"],
-    ["childRuns persistence","child_runs persistence","Actor.child_save_pending","child"]
+    ["childRuns persistence","child_runs persistence","Actor.child_save_pending","child"],
+    ["PlatformEventManager reconnect","ApifyEventManager reconnect","Actor.listen_events","event_stream"],
+    ["-","tiered_proxy_urls","ProxyConfiguration.tiered","proxy"],
+    ["-","new_proxy_info(proxy_tier)","TieredProxy.new_proxy_info","proxy"],
+    ["maxRetries (SDK reads)","max_retries (SDK reads)","Actor.set_read_retries","loopback"],
+    ["timeout inherit","timeout inherit","Actor.start","child_options"],
+    ["resurrect(options)","resurrect(options)","Actor.resurrect","child_options"],
+    ["abortWithParent (reuse)","abort_with_parent (reuse)","Actor.start","child_options"],
+    ["-","call(content_type)","Actor.call","child_options"],
+    ["-","start(content_type)","Actor.start","child_options"],
+    ["-","call_task(content_type)","Actor.call_task","child_options"],
+    ["-","start_task(content_type)","Actor.start_task","child_options"]
   ]
 }
