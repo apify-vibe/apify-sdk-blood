@@ -17,6 +17,35 @@ pub fn Actor.open_events(actor: Actor, config: http.WsDialConfig = http.WsDialCo
     }
 }
 
+priv enum EventPoll {
+    Text(str)
+    Idle
+    Closed
+    Disconnected
+}
+
+priv fn poll_event(mut actor: Actor, mut socket: http.WsConn, deadline: u64) -> EventPoll
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random }
+    fails { apify_client.ActorError }
+{
+    provide { tls.Unaudited } {
+        loop {
+            actor.tick()?
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .Idle }
+            let poll_until = std.num.min(deadline, http.read_deadline(now, 1000))
+            match try socket.next_event(poll_until) {
+                .Ok(.Some(.Message(.Text(text)))) => return .Text(text)
+                .Ok(.Some(.Message(.Binary(_)))) => fail apify_client.ActorError { message: "Expected a text event" }
+                .Ok(.None) | .Ok(.Some(.Closed(_))) => return .Closed
+                .Ok(_) | .Err(.Transport(.Timeout { .. })) => continue
+                .Err(.Transport(.Network { .. })) | .Err(.Transport(.Short { .. })) => return .Disconnected
+                .Err(_) => fail apify_client.ActorError { message: "Event stream failed" }
+            }
+        }
+    }
+}
+
 /// Read one batch without closing the socket on a timeout or count limit.
 pub fn Actor.read_events(
     mut actor: Actor, mut socket: http.WsConn, max_events: u64 = 100, timeout_ms: u64 = 5000,
@@ -27,25 +56,78 @@ pub fn Actor.read_events(
     ensure_open(actor)?
     if actor.events.finished || max_events == 0 { return 0 }
     if timeout_ms == 0 { fail apify_client.ActorError { message: "Missing event timeout" } }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let count: u64 = 0
+    while count < max_events && !actor.events.finished {
+        match poll_event(mut actor, mut socket, deadline)? {
+            .Text(text) => {
+                actor.handle_event(text)?
+                count += 1
+            }
+            .Closed | .Idle => break
+            .Disconnected => fail apify_client.ActorError { message: "Event stream failed" }
+        }
+    }
+    count
+}
+
+/// Own a single bounded listening session. A disconnect can lose events, and
+/// closing at a limit discards unread frames. Use read_events for resumable batches.
+/// The deadline covers polling, backoff and dialing, excluding synchronous DNS,
+/// control-frame flushing and work performed by event handlers.
+pub fn Actor.listen_events(
+    mut actor: Actor, config: http.WsDialConfig = http.WsDialConfig {},
+    max_events: u64 = 100, timeout_ms: u64 = 5000, max_reconnects: u64 = 3,
+) -> u64
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.events.finished || max_events == 0 { return 0 }
+    if timeout_ms == 0 || config.connect_timeout_ms == 0 {
+        fail apify_client.ActorError { message: "Missing event timeout" }
+    }
+    let endpoint = std.os.env("ACTOR_EVENTS_WEBSOCKET_URL") ?? ""
+    if endpoint.is_empty() { fail apify_client.ActorError { message: "Missing event URL" } }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let count: u64 = 0
+    let retries: u64 = 0
+    let delay: u64 = 100_000_000
     provide { tls.Unaudited } {
-        let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
-        let count: u64 = 0
-        while count < max_events && !actor.events.finished {
+        loop {
             actor.tick()?
             let now = std.sys.Clock.now()
-            if now >= deadline { break }
-            let poll_until = std.num.min(deadline, http.read_deadline(now, 1000))
-            match try socket.next_event(poll_until) {
-                .Ok(.Some(.Message(.Text(text)))) => {
-                    actor.handle_event(text)?
-                    count += 1
+            if now >= deadline { fail apify_client.ActorError { message: "Event connection timed out" } }
+            let remaining = 1 + (deadline - now - 1) / 1_000_000
+            let dial = http.WsDialConfig { connect_timeout_ms: std.num.min(remaining, config.connect_timeout_ms), ..config }
+            match try http.WsConn.connect(endpoint, [], .None, dial) {
+                .Ok(socket) => {
+                    defer socket.close(http.WsClose.normal(), 500)
+                    while count < max_events && !actor.events.finished {
+                        match poll_event(mut actor, mut socket, deadline)? {
+                            .Text(text) => {
+                                // Never retry event handling, including status updates and reboot.
+                                actor.process_event(text)?
+                                count += 1
+                            }
+                            .Idle => return count
+                            .Closed | .Disconnected => break
+                        }
+                    }
+                    if count == max_events || actor.events.finished { return count }
                 }
-                .Ok(.Some(.Message(.Binary(_)))) => fail apify_client.ActorError { message: "Expected a text event" }
-                .Ok(.None) | .Ok(.Some(.Closed(_))) => break
-                .Ok(_) | .Err(.Transport(.Timeout { .. })) => continue
-                .Err(_) => fail apify_client.ActorError { message: "Event stream failed" }
+                .Err(.Transport(.Network { .. })) | .Err(.Transport(.Short { .. })) |
+                .Err(.Transport(.NoAddress { .. })) | .Err(.Transport(.Timeout { .. })) => ()
+                .Err(_) => fail apify_client.ActorError { message: "Could not open event stream" }
             }
+            if retries >= max_reconnects { fail apify_client.ActorError { message: "Event reconnect limit reached" } }
+            let before = std.sys.Clock.now()
+            if before >= deadline || delay >= deadline - before {
+                fail apify_client.ActorError { message: "Event connection timed out" }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() })
+            delay = std.num.min(delay * 2, 1_000_000_000)
+            retries += 1
         }
-        count
     }
 }

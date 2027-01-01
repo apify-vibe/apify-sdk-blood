@@ -1,6 +1,8 @@
 namespace apify_sdk
 
-priv fn send_events(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn send_events(listener: std.os.Fd, first: str = r#"{"name":"systemInfo","data":{"isCpuOverloaded":false}}"#,
+    second: str = r#"{"name":"migrating","data":{"timeRemainingSecs":20}}"#, abrupt: bool = false,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let peer = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move peer)
     let buffer = std.bytes.Bytes.new()
@@ -18,8 +20,12 @@ priv fn send_events(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { s
     let headers = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept"
     std.sys.Net.send(peer, "HTTP/1.1 101 Switching Protocols\r\n$headers\r\n\r\n")?
     let frames = std.bytes.Bytes.new()
-    http.ws_encode_frame_into(mut frames, true, 1, r#"{"name":"systemInfo","data":{"isCpuOverloaded":false}}"#, .None)
-    http.ws_encode_frame_into(mut frames, true, 1, r#"{"name":"migrating","data":{"timeRemainingSecs":20}}"#, .None)
+    if !first.is_empty() { http.ws_encode_frame_into(mut frames, true, 1, first, .None) }
+    if !second.is_empty() { http.ws_encode_frame_into(mut frames, true, 1, second, .None) }
+    if abrupt {
+        std.sys.Net.send(peer, frames.view_of())?
+        return true
+    }
     http.ws_encode_frame_into(mut frames, true, 8, [], .None)
     std.sys.Net.send(peer, frames.view_of())?
     let close = std.bytes.Bytes.new()
@@ -66,5 +72,86 @@ test "events WebSocket delivers messages in order and signals migration before c
         }
         actor.exit()
         assert actor.event_state.as_str() == .Some("systemInfo migrating persistState(true) ")
+    }
+}
+
+priv fn check_reconnect(listener: std.os.Fd, local: http.WsDialConfig, name: str)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, apify_client.ActorError }
+{
+    let actor = Actor.init()?
+    let _ = actor.on("systemInfo", record_event)?
+    let _ = actor.on("persistState", record_event)?
+    let _ = actor.on(name, record_event)?
+    let terminal = std.json.encode(ActorEvent { name: name.clone() })
+    scope {
+        let server = fork {
+            let first = send_events(listener, r#"{"name":"systemInfo"}"#, "", true)?
+            let second = send_events(listener, terminal, r#"{"name":"systemInfo"}"#)?
+            first && second
+        }
+        let result = try actor.listen_events(local, 10, 3000, 1)
+        assert server.join()?
+        assert result? == 2
+    }
+    assert actor.is_aborting() == (name == "aborting")
+    assert actor.listen_events(local)? == 0
+    actor.exit()
+    let flag = if name == "migrating" { "true" } else { "false" }
+    assert actor.event_state.as_str() == .Some("systemInfo $name persistState($flag) ")
+}
+
+@timeout(ms: 15000)
+test "bounded event sessions reconnect after EOF and stop on migration or graceful abort" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.tasks.PoolTasks, std.sys.Net.Live,
+              std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sim.Env.set_var("ACTOR_EVENTS_WEBSOCKET_URL", "ws://127.0.0.1:$port/events")
+        let local = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        check_reconnect(listener, local, "aborting")?
+        check_reconnect(listener, local, "migrating")?
+    }
+}
+
+@timeout(ms: 10000)
+test "event retries share a single budget and malformed events are never retried" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.tasks.PoolTasks, std.sys.Net.Live,
+              std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sim.Env.set_var("ACTOR_EVENTS_WEBSOCKET_URL", "ws://127.0.0.1:$port/events")
+        let local = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        let actor = Actor.init()?
+        let _ = actor.on("systemInfo", record_event)?
+        assert actor.listen_events(local, 0)? == 0
+        assert (try actor.listen_events(local, 1, 0)) is .Err(_)
+        assert (try actor.listen_events()) is .Err(_)
+        scope {
+            let server = fork {
+                let first = send_events(listener, r#"{"name":"systemInfo"}"#, "")?
+                let second = send_events(listener, r#"{"name":"systemInfo"}"#, "")?
+                first && second
+            }
+            let result = try actor.listen_events(local, 5, 3000, 1)
+            assert server.join()?
+            assert result is .Err(error) && error.message == "Event reconnect limit reached"
+            assert actor.event_state.as_str() == .Some("systemInfo systemInfo ")
+        }
+        scope {
+            let server = fork { send_events(listener, "{", "")? }
+            let result = try actor.listen_events(local, 5, 1000, 3)
+            assert server.join()?
+            assert result is .Err(error) && error.message == "Invalid event JSON"
+        }
+        scope {
+            let server = fork { send_events(listener)? }
+            let result = try actor.listen_events(local, 1, 1000, 0)
+            assert server.join()?
+            assert result? == 1
+            assert actor.event_state.as_str() == .Some("systemInfo systemInfo systemInfo ")
+        }
     }
 }
