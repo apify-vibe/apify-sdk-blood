@@ -1,0 +1,137 @@
+namespace apify_sdk
+
+priv fn input_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .File
+}
+
+priv fn multiple_inputs() -> apify_client.ActorError {
+    apify_client.ActorError { message: "MULTIPLE_FILES: keep one Actor input in the default store or working directory" }
+}
+
+priv fn find_input_file(actor: Actor) -> str needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError } {
+    let key = actor.input_key
+    let record = std.path.join(actor.directory, "key_value_stores/default/$key")
+    let path = ""
+    for base in [record.clone(), key.clone()] {
+        if input_file("$base.json")? {
+            if !path.is_empty() { fail multiple_inputs() }
+            path = "$base.json"
+            // A plain JSON update of a legacy record leaves its old bytes and metadata in place.
+            if base == record && input_file("$base.__metadata__.json")? { continue }
+        }
+        if input_file(base)? {
+            if !path.is_empty() { fail multiple_inputs() }
+            path = base.clone()
+        }
+    }
+    if path.is_empty() { fail apify_client.ActorError { message: "NOT_FOUND: missing Actor input" } }
+    path
+}
+
+/// Return unmodified input bytes, including non-JSON files. The SDK does not decrypt encrypted input fields.
+pub fn Actor.get_input_bytes(actor: Actor) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if !actor.is_at_home() {
+        let path = find_input_file(actor) catch {
+            std.sys.IoError { .. } => fail apify_client.ActorError { message: "Could not locate local input" }
+            _ => ?
+        }
+        return std.sys.Fs.read(path) catch { _ => fail apify_client.ActorError { message: "Could not read local input" } }
+    }
+    let id = if actor.loopback_port is .Some(_) { "kv" } else {
+        apify_client.storage_segment(std.os.env("ACTOR_DEFAULT_KEY_VALUE_STORE_ID") ?? (std.os.env("APIFY_DEFAULT_KEY_VALUE_STORE_ID") ?? ""))?
+    }
+    let response = sdk_request(actor, .Get, "key-value-stores/$id/records/${actor.input_key}")?
+    if !response.is_ok() { fail apify_client.ActorError { message: "Input API returned HTTP ${response.status}" } }
+    response.body
+}
+
+priv fn read_actor_input(actor: Actor) -> std.json.Value
+    needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError }
+{
+    let path = find_input_file(actor)?
+    let input = if path != actor.input_key && !path.ends_with(".json") && input_file("$path.__metadata__.json")? {
+        read_input(actor.directory, actor.input_key)?
+    } else {
+        std.json.Value.parse_bytes(std.sys.Fs.read(path)?) catch {
+            _ => fail apify_client.ActorError { message: "PARSE_FAILED: expected JSON input, use get_input_bytes for binary data" }
+        }
+    }
+    if !input.is_object() || input.len() == 0 { return input }
+    prepare_input(input, local_input_schema()?)
+}
+
+priv fn local_input_schema() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, apify_client.ActorError } {
+    if input_file(".actor/actor.json")? {
+        let config = read_json<std.json.Value>(".actor/actor.json")?
+        let schema = config.get("input") ?? .Null
+        if schema.is_object() { return schema }
+        if schema is .Str { value } {
+            let path = std.path.normalize(std.path.join(".actor", value))
+            if std.path.is_abs(value) || path.starts_with("../") || !path.ends_with(".json") {
+                fail apify_client.ActorError { message: "Expected an input schema JSON path inside the project" }
+            }
+            if input_file(path)? { return read_json<std.json.Value>(path)? }
+            return .Null
+        }
+    }
+    for path in [".actor/INPUT_SCHEMA.json", "INPUT_SCHEMA.json", ".actor/input_schema.json", "input_schema.json"] {
+        if input_file(path)? { return read_json<std.json.Value>(path)? }
+    }
+    .Null
+}
+
+priv fn sheet_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn sheet_url(url: str) -> str {
+    let prefix = "https://docs.google.com/spreadsheets/d/"
+    if !url.starts_with(prefix) || url.starts_with("${prefix}e/") { return url.clone() }
+    let bytes: [u8] = url
+    let end = prefix.len()
+    while end < bytes.len() && (sheet_id_byte(bytes[end]) || bytes[end] == '-') { end += 1 }
+    if end == prefix.len() { return url.clone() }
+    for existing in ["/gviz", "/export"] {
+        let after = end + existing.len()
+        if url[end..].starts_with(existing) && (after == bytes.len() || !sheet_id_byte(bytes[after])) { return url.clone() }
+    }
+    "${url[0..end]}/gviz/tq?tqx=out:csv"
+}
+
+priv fn request_source(item: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = item else { return item.clone() }
+    let .Some(url) = (item.get("requestsFromUrl") ?? .Null).as_str() else { return item.clone() }
+    let converted = sheet_url(url)
+    if url == converted { return item.clone() }
+    let result = std.json.object()
+    for i in 0..keys.len() {
+        let value = if keys[i] == "requestsFromUrl" { std.json.Value.Str(converted.clone()) } else { values[i].clone() }
+        result.push(keys[i].clone(), value)
+    }
+    result.finish()
+}
+
+priv fn input_field(field: std.json.Value) -> std.json.Value {
+    let .List { items } = field else { return field.clone() }
+    let result: buf<std.json.Value> = std.buf.new()
+    for i in 0..items.len() { result.push(request_source(items[i])) }
+    .List { items: result }
+}
+
+/// Apply only top-level schema defaults. A supplied null or false overrides the default.
+priv fn prepare_input(input: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = input else { return input.clone() }
+    let result = std.json.object()
+    if (schema.get("properties") ?? .Null) is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            if input.get_view(names[i]) is .Some(_) { continue }
+            if (try fields[i].get("default")) is .Ok(value) { result.push(names[i].clone(), input_field(value)) }
+        }
+    }
+    for i in 0..keys.len() { result.push(keys[i].clone(), input_field(values[i])) }
+    result.finish()
+}

@@ -49,8 +49,8 @@ pub fn Actor.get_input(actor: Actor) -> std.json.Value
     fails { apify_client.ActorError }
 {
     ensure_open(actor)?
-    if actor.client is .Some(client) { return client.get_record(actor.input_key)? }
-    read_input(actor.directory, actor.input_key) catch {
+    if actor.client is .Some(client) { return prepare_input(client.get_record(actor.input_key)?, .Null) }
+    read_actor_input(actor) catch {
         std.sys.IoError { .. } => fail apify_client.ActorError { message: "Could not read local input" }
         _ => ?
     }
