@@ -1,0 +1,131 @@
+namespace apify_sdk
+
+priv fn record_name(key: str) -> str fails { apify_client.ActorError } {
+    if key.is_empty() || key == "." || key == ".." || key == "__metadata__" || key.starts_with("__RQ_STATE_")
+        || key.ends_with(".__metadata__") || key.contains("/") || key.contains("\\") {
+        fail storage_error("Invalid record key")
+    }
+    let encoded = ""
+    std.url.encode_component(mut encoded, key)
+    encoded
+}
+
+pub fn KeyValueStore.get_public_url(store: KeyValueStore, key: str) -> str fails { apify_client.ActorError } {
+    "https://api.apify.com/v2/key-value-stores/${store.id}/records/${record_name(key)?}"
+}
+
+pub fn KeyValueStore.get_value(store: KeyValueStore, actor: Actor, key: str) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Get, "key-value-stores/${store.id}/records/$name")?
+        if response.status == 404 { return .None }
+        return .Some(checked_json(response)?)
+    }
+    let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
+    if std.sys.Fs.exists("$path.json")? { return .Some(read_json<std.json.Value>("$path.json")?) }
+    if !std.sys.Fs.exists("$path.__metadata__.json")? { return .None }
+    .Some(read_input(actor.directory, name, store.id)?)
+}
+
+pub fn KeyValueStore.set_value(store: KeyValueStore, actor: Actor, key: str, value: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if value.is_null() { return store.delete(actor, key)? }
+    if actor.is_at_home() {
+        return check_storage_status(sdk_request(actor, .Put, "key-value-stores/${store.id}/records/$name", .Some(value.clone()))?)?
+    }
+    let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic("$folder/$name.json", std.json.encode_pretty(value))?
+}
+
+pub fn KeyValueStore.delete(store: KeyValueStore, actor: Actor, key: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = record_name(key)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Delete, "key-value-stores/${store.id}/records/$name")?
+        if response.status != 404 { check_storage_status(response)? }
+        return
+    }
+    let path = std.path.join(actor.directory, "key_value_stores/${store.id}/$name")
+    if std.sys.Fs.exists("$path.__metadata__.json")? {
+        let meta = read_json<RecordMetadata>("$path.__metadata__.json")?
+        if meta.key != key { fail storage_error("Record key mismatch") }
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        std.sys.Fs.remove("$path.__metadata__.json")?
+    }
+    if std.sys.Fs.exists("$path.json")? { std.sys.Fs.remove("$path.json")? }
+}
+
+pub fn KeyValueStore.list_keys(store: KeyValueStore, actor: Actor) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if actor.is_at_home() {
+        let next = ""
+        loop {
+            let page = sdk_data(actor, .Get, "key-value-stores/${store.id}/keys$next")?
+            let .List { items } = page.get("items") ?? .Null else { fail storage_error("Missing record list") }
+            for i in 0..items.len() { keys.push(storage_field(items[i], "key")?) }
+            if (page.get("isTruncated") ?? .Null) != .Bool(true) { break }
+            let cursor = storage_field(page, "nextExclusiveStartKey")?
+            if !seen.insert(cursor.clone()) { fail storage_error("Repeated record cursor") }
+            next = "?exclusiveStartKey=${record_name(cursor)?}"
+        }
+        return keys
+    }
+    let folder = std.path.join(actor.directory, "key_value_stores/${store.id}")
+    if !std.sys.Fs.exists(folder)? { return keys }
+    for entry in std.sys.Fs.list(folder)? {
+        let name = entry.name
+        if entry.kind != .File || !name.ends_with(".json") || name == "__metadata__.json" || name.starts_with("__RQ_STATE_") { continue }
+        let key = if name.ends_with(".__metadata__.json") {
+            read_json<RecordMetadata>("$folder/$name")?.key
+        } else {
+            let decoded = ""
+            std.url.decode_component(name[0..name.len() - 5], mut decoded) catch { _ => fail storage_error("Invalid record file name") }
+            decoded
+        }
+        if seen.insert(key.clone()) { keys.push(key.clone()) }
+    }
+    keys.sort()
+    keys
+}
+
+pub fn Actor.get_value(actor: Actor, key: str) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    actor.open_key_value_store()?.get_value(actor, key)?
+}
+
+pub fn Actor.set_value(actor: Actor, key: str, value: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    actor.open_key_value_store()?.set_value(actor, key, value)?
+}
+
+/// Save synchronously after a successful update, including on the first use.
+pub fn Actor.use_state(actor: Actor, key: str, initial: std.json.Value, update: (mut std.json.Value) -> ()) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let value = actor.get_value(key)? ?? initial.clone()
+    update(mut value)
+    actor.set_value(key, value)?
+    value
+}

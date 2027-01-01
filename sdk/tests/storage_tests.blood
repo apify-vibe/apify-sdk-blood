@@ -1,0 +1,195 @@
+namespace apify_sdk
+
+test "named datasets page, export, isolate and restart without overwriting existing rows" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset("orders")?
+        let rows = std.json.Value.parse(r#"[{"order":1},{"order":2}]"#)?
+        data.push_data(actor, rows)?
+        assert actor.open_dataset()?.get_data(actor)?.is_empty()
+        assert actor.open_dataset_by_id("orders")?.get_data(actor, 1, 1)?[0].get("order")?.as_u64() == .Some(2)
+        assert data.get_info(actor)?.get("itemCount")?.as_u64() == .Some(2)
+        let bad = std.json.Value.parse(r#"[{"order":3},1]"#)?
+        let rejected: Option<()> = try data.push_data(actor, bad)
+        assert rejected is .None
+        let store = actor.open_key_value_store("exports")?
+        data.export_to(actor, store, "new orders")?
+        assert store.list_keys(actor)? == ["new orders"]
+        assert store.get_info(actor)?.get("keyCount")?.as_u64() == .Some(1)
+        assert store.get_public_url("new orders")? == "https://api.apify.com/v2/key-value-stores/exports/records/new%20orders"
+        actor.exit()
+        let next = Actor.init()?
+        assert store.get_value(next, "new orders")? == .Some(rows.clone())
+        store.delete(next, "new orders")?
+        assert store.get_value(next, "new orders")? is .None
+        assert (try next.open_key_value_store("../escape")) is .Err(_)
+        let invalid: Option<()> = try next.set_value("../escape", rows)
+        assert invalid is .None
+    }
+}
+
+test "state is durable after each change and aliases resolve by storage type" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.sim.Env.set_var("ACTOR_STORAGES_JSON", r#"{"datasets":{"out":"ds1"},"keyValueStores":{"out":"kv1"},"requestQueues":{"out":"rq1"}}"#)
+        let actor = Actor.init()?
+        assert actor.open_dataset_alias("out")?.id() == "ds1"
+        assert actor.open_key_value_store_alias("out")?.id() == "kv1"
+        assert actor.open_request_queue_alias("out")?.id() == "rq1"
+        let first = actor.open_dataset_alias("temp")?.id()
+        assert first == actor.open_dataset_alias("temp")?.id()
+        let next = Actor.init()?
+        assert first == next.open_dataset_alias("temp")?.id()
+        assert next.open_dataset_alias("__default__")?.id() == next.open_dataset()?.id()
+        assert next.open_request_queue_alias("temp")?.id() != first
+        let again = Actor.init()?
+        assert first == again.open_dataset_alias("temp")?.id()
+        let value = actor.use_state("STATE", .Bool(false)) { state => state = .Bool(true) }?
+        assert value == .Bool(true)
+        assert Actor.init()?.get_value("STATE")? == .Some(.Bool(true))
+        actor.set_value("STATE", .Null)?
+        assert actor.get_value("STATE")? is .None
+    }
+}
+
+test "local queue deduplicates, reclaims, handles and recovers pending work" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let queue = actor.open_request_queue()?
+        let first = std.json.Value.parse(r#"{"url":"https://example.com/a","uniqueKey":"one"}"#)?
+        let second = std.json.Value.parse(r#"{"url":"https://example.com/b","uniqueKey":"two"}"#)?
+        let ids = queue.add_requests(actor, [first.clone(), second.clone()])?
+        assert queue.add_request(actor, first)? == ids[0]
+        let .Some(a) = queue.fetch_next_request(actor)? else { assert false; return }
+        assert queue.get_request(actor, ids[0])? == .Some(a.clone())
+        queue.reclaim_request(actor, a)?
+        let .Some(b) = queue.fetch_next_request(actor)? else { assert false; return }
+        assert storage_field(b, "id")? == ids[1]
+        queue.mark_request_handled(actor, b)?
+        let stale: Option<()> = try queue.mark_request_handled(actor, b)
+        assert stale is .None
+        assert queue.fetch_next_request(actor)? == .Some(a.clone())
+        assert queue.is_empty(actor)? && !queue.is_finished(actor)?
+        let reopened = actor.open_request_queue()?
+        assert reopened.fetch_next_request(actor)? == .Some(a.clone())
+        reopened.mark_request_handled(actor, a)?
+        assert reopened.is_finished(actor)?
+        assert reopened.get_info(actor)?.get("handledRequestCount")?.as_u64() == .Some(2)
+    }
+}
+
+test "logger filters levels, formats JSON and omits sensitive lines" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("APIFY_LOG_LEVEL", "warning")
+        std.sim.Env.set_var("APIFY_LOG_FORMAT", "JSON")
+        let log = Actor.init()?.log()?
+        assert log_line(log, 4, "INFO", "quiet") is .None
+        let line = log_line(log, 2, "WARNING", "password field") ?? ""
+        assert std.json.Value.parse(line)?.get("message")?.as_str() == .Some("[redacted]")
+        assert log_line(Logger {}, 1, "ERROR", "test") == .Some("ERROR test")
+    }
+}
+
+@timeout(ms: 20000)
+test "platform storage opens named resources, pages keys and propagates errors without local writes" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let server = fork {
+                let opened = serve_request(listener, "201 Created", r#"{"data":{"id":"ds1"}}"#)?
+                let push = serve_request(listener, "201 Created", "")?
+                let page = serve_request(listener, "200 OK", r#"[{"n":1}]"#)?
+                let write = serve_request(listener, "201 Created", "")?
+                let read = serve_request(listener, "200 OK", r#"{"n":1}"#)?
+                let start = serve_request(listener, "200 OK", r#"{"data":{"items":[{"key":"A"}],"isTruncated":true,"nextExclusiveStartKey":"A"}}"#)?
+                let end = serve_request(listener, "200 OK", r#"{"data":{"items":[{"key":"B"}],"isTruncated":false}}"#)?
+                let deleted = serve_request(listener, "204 No Content", "")?
+                let missing = serve_request(listener, "404 Not Found", "{}")?
+                let denied = serve_request(listener, "403 Forbidden", "{}")?
+                [opened, push, page, write, read, start, end, deleted, missing, denied]
+            }
+            let outcome: Option<()> = try platform_stores(actor)
+            let calls = server.join()?
+            assert outcome is .Some(_)
+            assert calls[0].starts_with("POST /v2/datasets?name=orders ")
+            assert calls[1].starts_with("POST /v2/datasets/ds1/items ")
+            assert calls[2].starts_with("GET /v2/datasets/ds1/items?offset=1&limit=2 ")
+            assert calls[3].starts_with("PUT /v2/key-value-stores/kv/records/A ")
+            assert calls[6].contains("?exclusiveStartKey=A ")
+            assert calls[7].starts_with("DELETE /v2/key-value-stores/kv/records/A ")
+            for call in calls { assert !std.text.ascii_lower_str(call).contains("authorization:") }
+        }
+        assert !std.sys.Fs.exists("storage")?
+    }
+}
+
+@timeout(ms: 20000)
+test "platform queue locks, updates, releases and marks handled with one client key" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let queue = actor.open_request_queue()?
+        let locked = r#"{"data":{"items":[{"id":"r1","url":"https://example.com","uniqueKey":"one","lockExpiresAt":"soon"}]}}"#
+        scope {
+            let server = fork {
+                let add = serve_request(listener, "201 Created", r#"{"data":{"requestId":"r1"}}"#)?
+                let lock = serve_request(listener, "201 Created", locked)?
+                let put = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
+                let unlock = serve_request(listener, "204 No Content", "")?
+                let again = serve_request(listener, "201 Created", locked)?
+                let done = serve_request(listener, "200 OK", r#"{"data":{}}"#)?
+                let info = serve_request(listener, "200 OK", r#"{"data":{"pendingRequestCount":0}}"#)?
+                [add, lock, put, unlock, again, done, info]
+            }
+            let outcome: Option<()> = try platform_queue(actor, mut queue)
+            let calls = server.join()?
+            assert outcome is .Some(_)
+            assert calls[0].starts_with("POST /v2/request-queues/rq/requests?")
+            assert calls[1].starts_with("POST /v2/request-queues/rq/head/lock?limit=1")
+            assert calls[1].contains("lockSecs=60")
+            assert calls[2].contains("forefront=true") && !calls[2].contains("handledAt")
+            assert calls[3].starts_with("DELETE /v2/request-queues/rq/requests/r1/lock?")
+            assert calls[5].starts_with("PUT /v2/request-queues/rq/requests/r1?")
+            assert calls[5].contains("handledAt") && !calls[5].contains("lockExpiresAt")
+            for i in 0..6 { assert calls[i].contains("clientKey=${queue.client_key}") }
+        }
+    }
+}
+
+priv fn platform_stores(actor: Actor)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let dataset = actor.open_dataset("orders")?
+    let row = std.json.Value.parse(r#"{"n":1}"#) ?? .Null
+    dataset.push_data(actor, row)?
+    assert dataset.get_data(actor, 1, 2)? == [row.clone()]
+    actor.set_value("A", row)?
+    assert actor.get_value("A")? == .Some(row.clone())
+    assert actor.open_key_value_store()?.list_keys(actor)? == ["A", "B"]
+    actor.set_value("A", .Null)?
+    assert actor.get_value("A")? is .None
+    let denied: Option<()> = try actor.set_value("A", row)
+    assert denied is .None
+}
+
+priv fn platform_queue(actor: Actor, mut queue: RequestQueue)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let request = std.json.Value.parse(r#"{"url":"https://example.com","uniqueKey":"one"}"#) ?? .Null
+    assert queue.add_request(actor, request)? == "r1"
+    let .Some(first) = queue.fetch_next_request(actor)? else { assert false; return }
+    assert !queue.is_finished(actor)?
+    queue.reclaim_request(actor, first, true)?
+    let .Some(second) = queue.fetch_next_request(actor)? else { assert false; return }
+    queue.mark_request_handled(actor, second)?
+    assert queue.is_finished(actor)?
+}

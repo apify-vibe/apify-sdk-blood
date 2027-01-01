@@ -1,0 +1,78 @@
+namespace apify_sdk
+
+/// Numeric levels follow the Apify log order from errors through debug.
+pub struct Logger {
+    pub level: u8 = 4
+    pub json: bool = false
+    pub prefix: str = ""
+    priv seen: Set<str> = Set.new()
+}
+
+pub fn Actor.log(actor: Actor) -> Logger needs { std.sys.Env } fails { apify_client.ActorError } {
+    ensure_open(actor)?
+    let level: u8 = match std.text.ascii_lower_str(std.os.env("APIFY_LOG_LEVEL") ?? "info") {
+        "off" | "0" => 0
+        "error" | "1" => 1
+        "warning" | "warn" | "2" => 2
+        "soft_fail" | "3" => 3
+        "debug" | "5" => 5
+        "perf" | "6" => 6
+        _ => 4
+    }
+    Logger { level, json: std.text.ascii_lower_str(std.os.env("APIFY_LOG_FORMAT") ?? "") == "json" }
+}
+
+priv fn log_line(logger: Logger, level: u8, name: str, message: str) -> Option<str> {
+    if logger.level < level { return .None }
+    let lower = std.text.ascii_lower_str("${logger.prefix}$message")
+    let text = if lower.contains("authorization") || lower.contains("token") || lower.contains("password")
+        || lower.contains("secret") || lower.contains("api_key") || lower.contains("apikey")
+        || lower.contains("bearer ") || (lower.contains("://") && lower.contains("@")) {
+        "[redacted]"
+    } else { "${logger.prefix}$message" }
+    if logger.json {
+        let row = std.json.object()
+        row.push("level", .Str(name.clone()))
+        row.push("message", .Str(text))
+        return .Some(std.json.encode(row.finish()))
+    }
+    .Some("$name $text")
+}
+
+priv fn emit_log(logger: Logger, level: u8, name: str, message: str) needs { std.sys.Stdio } {
+    if log_line(logger, level, name, message) is .Some(line) { std.sys.Stdio.eprintln(line) }
+}
+
+pub fn Logger.warning_once(mut logger: Logger, message: str) needs { std.sys.Stdio } {
+    if log_line(logger, 2, "WARNING", message) is .Some(line) && logger.seen.insert(line.clone()) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+pub fn Logger.error(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 1, "ERROR", message)
+}
+
+pub fn Logger.warning(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 2, "WARNING", message)
+}
+
+pub fn Logger.soft_fail(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 3, "SOFT_FAIL", message)
+}
+
+pub fn Logger.info(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 4, "INFO", message)
+}
+
+pub fn Logger.debug(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 5, "DEBUG", message)
+}
+
+pub fn Logger.perf(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 6, "PERF", message)
+}
+
+pub fn Logger.exception(logger: Logger, message: str) needs { std.sys.Stdio } {
+    emit_log(logger, 1, "EXCEPTION", message)
+}

@@ -1,0 +1,222 @@
+namespace apify_sdk
+
+priv fn storage_error(message: str) -> apify_client.ActorError {
+    apify_client.ActorError { message: message.clone() }
+}
+
+priv fn checked_json(response: http.ClientResponse) -> std.json.Value fails { apify_client.ActorError } {
+    check_storage_status(response)?
+    response.json<std.json.Value>() catch { _ => fail storage_error("Expected a JSON record") }
+}
+
+priv fn check_storage_status(response: http.ClientResponse) fails { apify_client.ActorError } {
+    if !response.is_ok() { fail storage_error("Storage API returned HTTP ${response.status}") }
+}
+
+priv fn storage_field(data: std.json.Value, key: str) -> str fails { apify_client.ActorError } {
+    let field = data.get(key) ?? .Null
+    let .Some(value) = field.as_str() else { fail storage_error("Missing storage field $key") }
+    value.clone()
+}
+
+priv struct StorageKind {
+    collection: str
+    suffix: str
+    fixture: str
+}
+
+priv fn storage_id_for(actor: Actor, kind: StorageKind, name: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if name.is_empty() {
+        if !actor.is_at_home() { return "default" }
+        if actor.loopback_port is .Some(_) { return kind.fixture.clone() }
+        return apify_client.storage_segment(std.os.env("ACTOR_DEFAULT_${kind.suffix}") ?? (std.os.env("APIFY_DEFAULT_${kind.suffix}") ?? ""))?
+    }
+    let safe = apify_client.storage_segment(name)?
+    if !actor.is_at_home() { return safe }
+    let data = sdk_data(actor, .Post, "${kind.collection}?name=$safe")?
+    apify_client.storage_segment(storage_field(data, "id")?)?
+}
+
+/// Aliases without a declared ID get an unnamed storage for this run.
+priv fn storage_alias(mut actor: Actor, collection: str, group: str, alias: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let name = apify_client.storage_segment(alias)?
+    let kind = match collection {
+        "datasets" => "Dataset"
+        "key-value-stores" => "KeyValueStore"
+        _ => "RequestQueue"
+    }
+    let base = std.os.env("APIFY_API_PUBLIC_BASE_URL") ?? "https://api.apify.com"
+    let user = std.os.env("APIFY_USER_ID") ?? ""
+    let scope = std.enc.hex_str(std.crypto.sha256("$base$user"))
+    let key = "$kind,$name,${scope[0..8]}"
+    if actor.aliases.get_cloned_str(key) is .Some(id) { return id.clone() }
+    let raw = std.os.env("ACTOR_STORAGES_JSON") ?? "{}"
+    let declared = std.json.Value.parse(raw) catch { _ => fail storage_error("Invalid storage aliases") }
+    let group_data = declared.get(group) ?? .Null
+    if (try group_data.get(name)) is .Ok(_) {
+        return apify_client.storage_segment(storage_field(group_data, name)?)?
+    }
+    let record = "APIFY_STORAGE_ALIASES_MAPPING"
+    let saved = actor.get_value(record)?
+    let legacy: Option<std.json.Value> = if saved is .None { actor.get_value("__STORAGE_ALIASES_MAPPING")? } else { .None }
+    let mapping = saved ?? (legacy ?? std.json.object().finish())
+    let .Object { keys, values } = mapping else { fail storage_error("Invalid storage alias mapping") }
+    if (try mapping.get(key)) is .Ok(_) {
+        let restored = apify_client.storage_segment(storage_field(mapping, key)?)?
+        actor.aliases.insert(key, restored.clone())
+        return restored
+    }
+    let id = if actor.is_at_home() {
+        apify_client.storage_segment(storage_field(sdk_data(actor, .Post, collection)?, "id")?)?
+    } else { random_id("alias")? }
+    let merged = std.json.object()
+    for i in 0..keys.len() { merged.push(keys[i], values[i].clone()) }
+    merged.push(key, .Str(id.clone()))
+    actor.set_value(record, merged.finish())?
+    actor.aliases.insert(key, id.clone())
+    id
+}
+
+pub fn Dataset.id(storage: Dataset) -> str { storage.id.clone() }
+
+pub struct Dataset {
+    priv id: str
+}
+
+pub fn Actor.open_dataset(actor: Actor, name: str = "") -> Dataset
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let id = storage_id_for(actor, StorageKind { collection: "datasets", suffix: "DATASET_ID", fixture: "ds" }, name)?
+    actor.open_dataset_by_id(id)?
+}
+
+pub fn Actor.open_dataset_by_id(actor: Actor, id: str) -> Dataset
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    Dataset { id: apify_client.storage_segment(id)? }
+}
+
+pub fn Actor.open_dataset_alias(mut actor: Actor, alias: str) -> Dataset
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if alias == "__default__" { return actor.open_dataset()? }
+    let id = storage_alias(mut actor, "datasets", "datasets", alias)?
+    actor.open_dataset_by_id(id)?
+}
+
+pub fn Dataset.get_info(storage: Dataset, actor: Actor) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() { return sdk_data(actor, .Get, "datasets/$id")? }
+    let info = std.json.object()
+    info.push("id", .Str(id.clone()))
+    info.push("itemCount", std.json.Value.from_u64(local_rows(actor, id)?.len()))
+    info.finish()
+}
+
+pub fn KeyValueStore.id(storage: KeyValueStore) -> str { storage.id.clone() }
+
+pub struct KeyValueStore {
+    priv id: str
+}
+
+pub fn Actor.open_key_value_store(actor: Actor, name: str = "") -> KeyValueStore
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let id = storage_id_for(actor, StorageKind { collection: "key-value-stores", suffix: "KEY_VALUE_STORE_ID", fixture: "kv" }, name)?
+    actor.open_key_value_store_by_id(id)?
+}
+
+pub fn Actor.open_key_value_store_by_id(actor: Actor, id: str) -> KeyValueStore
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    KeyValueStore { id: apify_client.storage_segment(id)? }
+}
+
+pub fn Actor.open_key_value_store_alias(mut actor: Actor, alias: str) -> KeyValueStore
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if alias == "__default__" { return actor.open_key_value_store()? }
+    let id = storage_alias(mut actor, "key-value-stores", "keyValueStores", alias)?
+    actor.open_key_value_store_by_id(id)?
+}
+
+pub fn KeyValueStore.get_info(storage: KeyValueStore, actor: Actor) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() { return sdk_data(actor, .Get, "key-value-stores/$id")? }
+    let info = std.json.object()
+    info.push("id", .Str(id.clone()))
+    info.push("keyCount", std.json.Value.from_u64(storage.list_keys(actor)?.len()))
+    info.finish()
+}
+
+pub fn RequestQueue.id(storage: RequestQueue) -> str { storage.id.clone() }
+
+pub struct RequestQueue {
+    priv id: str
+    priv client_key: str
+    priv leased: Set<str> = Set.new()
+}
+
+pub fn Actor.open_request_queue(actor: Actor, name: str = "") -> RequestQueue
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let id = storage_id_for(actor, StorageKind { collection: "request-queues", suffix: "REQUEST_QUEUE_ID", fixture: "rq" }, name)?
+    actor.open_request_queue_by_id(id)?
+}
+
+pub fn Actor.open_request_queue_by_id(actor: Actor, id: str) -> RequestQueue
+    needs { std.sys.Random } fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    RequestQueue { id: apify_client.storage_segment(id)?, client_key: random_id("queue")? }
+}
+
+pub fn Actor.open_request_queue_alias(mut actor: Actor, alias: str) -> RequestQueue
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    if alias == "__default__" { return actor.open_request_queue()? }
+    let id = storage_alias(mut actor, "request-queues", "requestQueues", alias)?
+    actor.open_request_queue_by_id(id)?
+}
+
+pub fn RequestQueue.get_info(storage: RequestQueue, actor: Actor) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let id = apify_client.storage_segment(storage.id)?
+    if actor.is_at_home() { return sdk_data(actor, .Get, "request-queues/$id")? }
+    let info = std.json.object()
+    info.push("id", .Str(id.clone()))
+    let entries = read_queue(actor, id)?
+    let pending: u64 = 0
+    for entry in entries { if !entry.handled { pending += 1 } }
+    info.push("pendingRequestCount", std.json.Value.from_u64(pending))
+    info.push("handledRequestCount", std.json.Value.from_u64(entries.len() - pending))
+    info.push("totalRequestCount", std.json.Value.from_u64(entries.len()))
+    info.finish()
+}
