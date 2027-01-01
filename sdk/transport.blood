@@ -1,0 +1,57 @@
+namespace apify_sdk
+
+/// Use only with a local test fixture. This client never reads or sends credentials.
+pub fn Actor.loopback(port: u16, run_id: str = "run1") -> Actor {
+    Actor {
+        client: .Some(apify_client.ApifyClient.loopback(port))
+        directory: ""
+        input_key: "INPUT"
+        run_id: run_id.clone()
+        loopback_port: .Some(port)
+    }
+}
+
+/// Additional SDK operations that the pinned client doesn't expose yet.
+/// Only a fixed origin receives the platform's credential. Never follow redirects.
+/// Resource code must encode every user-controlled segment before adding it to path.
+priv fn sdk_request(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None) -> http.ClientResponse
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if actor.client is .None { fail apify_client.ActorError { message: "Expected a platform client" } }
+    if path.is_empty() || path.starts_with("/") || path.contains("#") || path.contains("\r") || path.contains("\n") {
+        fail apify_client.ActorError { message: "Invalid API path" }
+    }
+    let local = actor.loopback_port is .Some(_)
+    let port = actor.loopback_port ?? 0
+    let origin = if local { "http://127.0.0.1:$port" } else { "https://api.apify.com" }
+    let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+    let request = http.ClientRequest.new(method, "$origin/v2/$path")
+    if body is .Some(value) { request = request.with_json(value) }
+    if !local {
+        let credential = std.os.env("APIFY_TOKEN") ?? ""
+        if credential.is_empty() { fail apify_client.ActorError { message: "Missing platform credentials" } }
+        request = request.with_bearer(credential) catch {
+            _ => fail apify_client.ActorError { message: "Invalid platform credentials" }
+        }
+    }
+    provide { tls.Unaudited, http.ClientFetch(config) } {
+        http.Client.execute(request) catch {
+            _ => fail apify_client.ActorError { message: "Apify API request failed" }
+        }
+    }
+}
+
+priv fn sdk_data(actor: Actor, method: http.Method, path: str, body: Option<std.json.Value> = .None) -> std.json.Value
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let response = sdk_request(actor, method, path, body)?
+    if !response.is_ok() { fail apify_client.ActorError { message: "Apify API returned HTTP ${response.status}" } }
+    let .Ok(envelope) = try response.json<std.json.Value>() else {
+        fail apify_client.ActorError { message: "Expected a JSON response" }
+    }
+    let .Ok(data) = try envelope.get("data") else { fail apify_client.ActorError { message: "Missing API data" } }
+    data
+}
