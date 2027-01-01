@@ -1,4 +1,7 @@
 *
 !workspace.blood
 !package.lock
-!sdk/package.blood
+!.actor/Dockerfile
+!.actor/*.json
+!.actor/*.blood
+!sdk/*.blood

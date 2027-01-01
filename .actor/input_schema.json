@@ -1,0 +1,19 @@
+{
+    "title": "Text to measure",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "text": {
+            "title": "Text",
+            "type": "string",
+            "description": "Enter up to 4,096 UTF-8 bytes with at least one nonblank line. Use up to 100 lines.",
+            "editor": "textarea",
+            "minLength": 1,
+            "maxLength": 4096,
+            "prefill": "Apify\nčaj"
+        }
+    },
+    "required": [
+        "text"
+    ]
+}

@@ -1,0 +1,44 @@
+{
+    "actorSpecification": 1,
+    "fields": {
+        "type": "object",
+        "properties": {
+            "line": {
+                "type": "integer",
+                "description": "One-based line number in the input."
+            },
+            "bytes": {
+                "type": "integer",
+                "description": "UTF-8 bytes in the line, excluding its line break."
+            }
+        },
+        "required": [
+            "line",
+            "bytes"
+        ]
+    },
+    "views": {
+        "metrics": {
+            "title": "Text metrics",
+            "transformation": {
+                "fields": [
+                    "line",
+                    "bytes"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "line": {
+                        "label": "Line number",
+                        "format": "number"
+                    },
+                    "bytes": {
+                        "label": "UTF-8 bytes",
+                        "format": "number"
+                    }
+                }
+            }
+        }
+    }
+}

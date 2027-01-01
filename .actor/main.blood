@@ -1,0 +1,55 @@
+namespace example
+
+@derive(std.Json)
+priv struct Input {
+    text: str
+}
+
+priv fn run(actor: apify_sdk.Actor) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+{
+    let .Ok(raw) = try actor.get_input() else {
+        std.sys.Stdio.eprintln("Could not read Actor input")
+        return 1
+    }
+    let .Ok(input) = try std.json.decode<Input>(raw.encode()) else {
+        std.sys.Stdio.eprintln("Expected a text field")
+        return 1
+    }
+    if input.text.trim().is_empty() || input.text.len() > 4096 {
+        std.sys.Stdio.eprintln("Expected nonblank text up to 4096 UTF-8 bytes")
+        return 1
+    }
+    let count: u64 = 0
+    for _ in input.text.lines() { count += 1 }
+    if count > 100 {
+        std.sys.Stdio.eprintln("Expected up to 100 lines")
+        return 1
+    }
+    let index: u64 = 0
+    for line in input.text.lines() {
+        index += 1
+        if line.trim().is_empty() { continue }
+        let row = std.json.object()
+        row.push("line", std.json.Value.from_u64(index))
+        row.push("bytes", std.json.Value.from_u64(line.len()))
+        if (try actor.push_data(row.finish())) is .Err(_) {
+            std.sys.Stdio.eprintln("Could not append line metrics")
+            return 1
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup } {
+        let .Ok(actor) = try apify_sdk.Actor.init() else {
+            std.sys.Stdio.eprintln("Invalid Actor environment")
+            return 1
+        }
+        let status = run(actor)
+        actor.exit()
+        if status == 0 { std.sys.Stdio.write_out("Saved line metrics to the dataset\n")? }
+        status
+    }
+}

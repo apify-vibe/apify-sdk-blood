@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "apify-sdk-blood",
+    "title": "BLOOD SDK Text Metrics",
+    "description": "Measure each nonempty line of text in bytes. The BLOOD SDK saves one dataset row per line.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}
