@@ -1,0 +1,79 @@
+namespace apify_sdk
+
+test "dataset query projects in field order, flattens nested fields and counts source rows" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset()?
+        let order = std.json.Value.parse(r#"{"id":7,"remove":4,"\u0023note":1,"address":{"box":{"id":2}},"items":[{"sku":"A"},{"sku":"B"}]}"#)?
+        append_item(actor.directory, order)?
+        append_item(actor.directory, std.json.Value.parse(r#"{"\u0023debug":"hidden"}"#)?)?
+        let query = DatasetQuery {
+            offset: 1, limit: 1, desc: true, clean: true, flatten: ["address"], unwind: ["items"],
+            fields: ["sku","address.box.id","remove","id","#note","missing"], omit: ["remove"]
+        }
+        let page = data.get_page(actor, query)?
+        assert page.total == .Some(2) && page.offset == 1 && page.limit == 1 && page.desc
+        assert page.items.len() == 2
+        assert page.items[0].encode() == r#"{"sku":"A","address.box.id":2,"id":7}"#
+        assert page.items[1].get("sku")?.as_str() == .Some("B")
+        assert data.list_items(actor, query)? == page.items
+        let result: Vec<std.json.Value> = []
+        data.iterate_query(actor, DatasetQuery { clean: true }) { item => result.push(item.clone()) }?
+        assert result.len() == 1 && result[0].get_view("#note") is .None
+        assert data.get_data(actor, 0, 1)? == [order.clone()]
+        let invalid: Option<DatasetPage> = try data.get_page(actor, DatasetQuery { view: "named" })
+        assert invalid is .None
+    }
+}
+
+test "unwind handles sequential fields, collisions, scalars and rows without a field" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = Actor.init()?
+        let data = actor.open_dataset()?
+        for text in [r#"{"id":1,"child":{"id":2,"tags":["x","y"]}}"#, r#"{"child":[]}"#, r#"{"child":3}"#, "{}"] {
+            append_item(actor.directory, std.json.Value.parse(text)?)?
+        }
+        let query = DatasetQuery { unwind: ["child","tags"], skip_empty: true }
+        let rows = data.list_items(actor, query)?
+        assert rows.len() == 3
+        assert rows[0] == std.json.Value.parse(r#"{"id":2,"tags":"x"}"#)?
+        assert rows[1] == std.json.Value.parse(r#"{"id":2,"tags":"y"}"#)?
+        assert rows[2] == std.json.Value.parse(r#"{"child":3}"#)?
+        assert data.list_items(actor, DatasetQuery { limit: 0 })?.is_empty()
+    }
+}
+
+@timeout(ms: 20000)
+test "platform dataset query escapes names and uses source offsets across empty and expanded pages" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        let data = actor.open_dataset_by_id("orders")?
+        let query = DatasetQuery {
+            offset: 2, limit: 2, desc: true, fields: ["a&b","x y"], omit: ["z"], unwind: ["items"],
+            flatten: ["address"], clean: true, skip_hidden: true, skip_empty: true, view: "a#b"
+        }
+        let status = "200 OK\r\nX-Apify-Pagination-Total: 4\r\nX-Apify-Pagination-Limit: 1"
+        scope {
+            let server = fork {
+                let first = serve_request(listener, status, "[]")?
+                let next = serve_request(listener, status, r#"[{"a&b":1},{"a&b":2}]"#)?
+                [first, next]
+            }
+            let items: Option<Vec<std.json.Value>> = try data.list_items(actor, query)
+            let calls = server.join()?
+            assert calls[0].starts_with("GET /v2/datasets/orders/items?offset=2&limit=2&fields=a%26b,x%20y")
+            assert calls[1].starts_with("GET /v2/datasets/orders/items?offset=3&limit=1&")
+            for call in calls {
+                assert call.contains("&omit=z&unwind=items&flatten=address&desc=1&clean=1&skipEmpty=1&skipHidden=1&view=a%23b ")
+            }
+            assert items.get()?.len() == 2
+        }
+        let invalid: Option<DatasetPage> = try data.get_page(actor, DatasetQuery { fields: ["a,b"] })
+        assert invalid is .None
+    }
+}

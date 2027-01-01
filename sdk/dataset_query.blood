@@ -1,0 +1,206 @@
+namespace apify_sdk
+
+/// Offset and limit count stored items before projection, empty-row filtering or unwind.
+pub struct DatasetQuery {
+    pub offset: u64 = 0
+    pub limit: u64 = 999999999999
+    pub fields: Vec<str> = []
+    pub omit: Vec<str> = []
+    pub unwind: Vec<str> = []
+    pub flatten: Vec<str> = []
+    pub desc: bool = false
+    pub clean: bool = false
+    pub skip_empty: bool = false
+    pub skip_hidden: bool = false
+    /// Named dataset views require platform storage.
+    pub view: str = ""
+}
+
+pub struct DatasetPage {
+    pub items: Vec<std.json.Value> = []
+    pub offset: u64
+    pub limit: u64
+    pub total: Option<u64> = .None
+    pub desc: bool
+}
+
+priv fn append_columns(mut path: str, parameter: str, names: Vec<str>) fails { apify_client.ActorError } {
+    if names.is_empty() { return }
+    path.push("&$parameter=")
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.is_empty() || name.contains(",") || !seen.insert(name.clone()) {
+            fail storage_error("Expected distinct nonempty column names without commas")
+        }
+        if i > 0 { path.push(",") }
+        std.url.encode_component(mut path, name)
+    }
+}
+
+priv fn query_path(dataset: Dataset, query: DatasetQuery) -> str fails { apify_client.ActorError } {
+    let path = "datasets/${dataset.id}/items?offset=${query.offset}&limit=${query.limit}"
+    append_columns(mut path, "fields", query.fields)?
+    append_columns(mut path, "omit", query.omit)?
+    append_columns(mut path, "unwind", query.unwind)?
+    append_columns(mut path, "flatten", query.flatten)?
+    if query.desc { path.push("&desc=1") }
+    if query.clean { path.push("&clean=1") }
+    if query.skip_empty { path.push("&skipEmpty=1") }
+    if query.skip_hidden { path.push("&skipHidden=1") }
+    if !query.view.is_empty() {
+        path.push("&view=")
+        std.url.encode_component(mut path, query.view)
+    }
+    path
+}
+
+priv fn has_column(names: Vec<str>, key: str) -> bool {
+    for name in names { if name == key { return true } }
+    false
+}
+
+priv fn flatten_column(mut columns: Vec<(str, std.json.Value)>, key: str, value: std.json.Value, depth: u64)
+    fails { apify_client.ActorError }
+{
+    if depth > 64 { fail storage_error("Dataset column nesting limit") }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            flatten_column(mut columns, "$key.${keys[i]}", values[i], depth + 1)?
+        }
+    } else { columns.push((key.clone(), value.clone())) }
+}
+
+priv fn project_row(row: std.json.Value, query: DatasetQuery) -> std.json.Value fails { apify_client.ActorError } {
+    let .Object { keys, values } = row else { fail storage_error("Expected dataset object") }
+    let columns: Vec<(str, std.json.Value)> = []
+    let hidden = query.clean || query.skip_hidden
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if (hidden && key.starts_with("#")) || has_column(query.omit, key) { continue }
+        if has_column(query.flatten, key) {
+            flatten_column(mut columns, key, values[i], 0)?
+        } else { columns.push((key.clone(), values[i].clone())) }
+    }
+    let result = std.json.object()
+    let names: Set<str> = Set.new()
+    for column in columns {
+        if !names.insert(column.0.clone()) { fail storage_error("Flattened dataset column collision") }
+        if !has_column(query.omit, column.0) { result.push(column.0, column.1) }
+    }
+    let flat = result.finish()
+    if query.fields.is_empty() { return flat }
+    let selected = std.json.object()
+    for field in query.fields {
+        if (try flat.get(field)) is .Ok(value) { selected.push(field, value) }
+    }
+    selected.finish()
+}
+
+/// Child keys take precedence over parent keys. Array scalars keep the original column name.
+priv fn merge_item(row: std.json.Value, field: str, child: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = row else { return row.clone() }
+    let merged = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == field || child.get_view(keys[i]) is .Some(_) { continue }
+        merged.push(keys[i].clone(), values[i].clone())
+    }
+    if child is .Object { keys: names, values: entries } {
+        for i in 0..names.len() { merged.push(names[i].clone(), entries[i].clone()) }
+    } else { merged.push(field, child) }
+    merged.finish()
+}
+
+priv fn expand_row(mut result: Vec<std.json.Value>, row: std.json.Value, query: DatasetQuery, index: u64)
+    fails { apify_client.ActorError }
+{
+    if index == query.unwind.len() {
+        let item = project_row(row, query)?
+        if item.len() > 0 || !(query.skip_empty || query.clean) { result.push(item) }
+        return
+    }
+    let field = query.unwind[index]
+    let value = row.get(field) ?? .Null
+    if value is .List { items } {
+        for i in 0..items.len() {
+            expand_row(mut result, merge_item(row, field, items[i]), query, index + 1)?
+        }
+    } else if value.is_object() {
+        expand_row(mut result, merge_item(row, field, value), query, index + 1)?
+    } else { expand_row(mut result, row, query, index + 1)? }
+}
+
+priv fn page_header(response: http.ClientResponse, name: str) -> Option<u64> fails { apify_client.ActorError } {
+    let .Some(text) = response.headers.get(name) else { return .None }
+    let number = std.num.parse_u64(text) catch { _ => fail storage_error("Invalid dataset pagination header") }
+    .Some(number)
+}
+
+pub fn Dataset.get_page(dataset: Dataset, actor: Actor, query: DatasetQuery) -> DatasetPage
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let page = DatasetPage { offset: query.offset, limit: query.limit, desc: query.desc }
+    if query.limit == 0 { return page }
+    let path = query_path(dataset, query)?
+    if actor.is_at_home() {
+        let response = sdk_request(actor, .Get, path)?
+        let .List { items } = checked_json(response)? else { fail storage_error("Expected dataset array") }
+        page.total = page_header(response, "X-Apify-Pagination-Total")?
+        page.limit = page_header(response, "X-Apify-Pagination-Limit")? ?? query.limit
+        if page.limit == 0 || (page_header(response, "X-Apify-Pagination-Offset")? ?? query.offset) != query.offset {
+            fail storage_error("Invalid dataset page range")
+        }
+        page.items = [items[i].clone() for i in 0..items.len()]
+        return page
+    }
+    if !query.view.is_empty() { fail storage_error("Named dataset views require platform storage") }
+    if query.unwind.len() > 64 { fail storage_error("Dataset unwind nesting limit") }
+    let rows = local_rows(actor, dataset.id)?
+    page.total = .Some(rows.len())
+    let index = query.offset
+    while index < rows.len() && index - query.offset < query.limit {
+        let position = if query.desc { rows.len() - 1 - index } else { index }
+        let row = read_json<std.json.Value>(rows[position].1)?
+        expand_row(mut page.items, row, query, 0)?
+        index += 1
+    }
+    page
+}
+
+pub fn Dataset.iterate_query(dataset: Dataset, actor: Actor, query: DatasetQuery, visit: (std.json.Value) -> ())
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    ensure_open(actor)?
+    let current = query.clone()
+    let remaining = query.limit
+    while remaining > 0 {
+        current.limit = std.num.min(1000, remaining)
+        let page = dataset.get_page(actor, current)?
+        // The API slices source rows first. Filtered pages may be empty or larger than the limit.
+        let step = std.num.min(current.limit, page.limit)
+        if page.total is .None {
+            if page.items.is_empty() { return }
+            if query.unwind.is_empty() && !query.clean && !query.skip_empty && query.view.is_empty() {
+                step = std.num.min(step, page.items.len())
+            }
+        }
+        for item in page.items { visit(item) }
+        remaining -= step
+        if remaining == 0 { return }
+        if page.total is .Some(total) && (current.offset >= total || total - current.offset <= step) { return }
+        if step > u64.MAX - current.offset { fail storage_error("Dataset offset overflow") }
+        current.offset += step
+    }
+}
+
+pub fn Dataset.list_items(dataset: Dataset, actor: Actor, query: DatasetQuery = DatasetQuery {}) -> Vec<std.json.Value>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError, std.sys.IoError }
+{
+    let result: Vec<std.json.Value> = []
+    dataset.iterate_query(actor, query) { item => result.push(item.clone()) }?
+    result
+}
