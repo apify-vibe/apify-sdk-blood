@@ -84,8 +84,9 @@ pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None
     if actor.closed { return actor.final_code }
     actor.final_code = code
     defer actor.exit()
+    let charges = try actor.teardown_charging()
     if !actor.migrating { actor.abort_child_runs()? }
-    actor.teardown_charging()?
+    charges?
     if message is .Some(text) { actor.set_status_message(text, true)? }
     code
 }
@@ -97,12 +98,24 @@ pub fn Actor.fail(mut actor: Actor, message: str, code: u8 = 1) -> u8
     actor.finish(std.num.max(code, 1u8), .Some(message.clone()))?
 }
 
+/// Load platform state before starting work. Local Actors need no network.
+pub fn Actor.prepare(mut actor: Actor)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    if !actor.is_at_home() { return }
+    actor.load_child_runs()?
+    if !actor.billing.configured { actor.load_charging()? }
+}
+
 /// A returned error sets the user-function failure code. The run always receives its exit event.
 pub fn Actor.main(work: (mut Actor) -> Result<(), apify_client.ActorError>) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     let actor = Actor.init()?
+    actor.prepare()?
     let outcome = work(mut actor)
     if outcome is .Err(_) { return actor.finish(91)? }
     actor.finish()?

@@ -20,6 +20,7 @@ pub fn Actor.metamorph(
     if actor.events.finished { fail apify_client.ActorError { message: "Cannot metamorph after event shutdown" } }
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
     persist_event(mut actor, false)
+    actor.flush_charging()?
     let run = client.metamorph(actor.run_id, target_actor_id, input, build)?
     close_actor(mut actor)
     run
@@ -35,6 +36,7 @@ pub fn Actor.reboot(mut actor: Actor) -> std.json.Value
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
     // Migration or graceful abort may already have sent the final persistence signal.
     if !actor.events.finished { persist_event(mut actor, false) }
+    actor.flush_charging()?
     let run = client.reboot(actor.run_id)?
     close_actor(mut actor)
     run

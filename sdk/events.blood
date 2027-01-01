@@ -21,6 +21,9 @@ priv struct EventRegistry {
     last_id: u64 = 0
     last_tick: Option<u64> = .None
     finished: bool = false
+    interval_ns: u64 = PERSIST_INTERVAL_NS
+    pending_message: Option<str> = .None
+    terminal: bool = false
 }
 
 /// Returns a subscription ID. Handlers run synchronously in registration order.
@@ -43,6 +46,10 @@ pub fn Actor.off(mut actor: Actor, id: u64) -> bool {
         }
     }
     false
+}
+
+pub fn Actor.off_event(mut actor: Actor, name: str) {
+    actor.events.listeners.retain { listener => listener.name != name }
 }
 
 priv fn emit_event(mut actor: Actor, event: ActorEvent) {
@@ -73,7 +80,7 @@ pub fn Actor.tick(mut actor: Actor) needs { std.sys.Clock } fails { apify_client
     ensure_open(actor)?
     let .Some(last) = actor.events.last_tick else { return }
     let now = std.sys.Clock.now()
-    if !actor.events.finished && now >= last && now - last >= PERSIST_INTERVAL_NS {
+    if !actor.events.finished && now >= last && now - last >= actor.events.interval_ns {
         actor.events.last_tick = .Some(now)
         persist_event(mut actor, false)
     }
@@ -86,12 +93,56 @@ pub fn Actor.handle_event(mut actor: Actor, json: str) fails { apify_client.Acto
     let event = std.json.decode<ActorEvent>(json) catch {
         _ => fail apify_client.ActorError { message: "Invalid event JSON" }
     }
-    if event.name.is_empty() || event.name == "persistState" || !(event.data is .Object { .. } || event.data is .Null) {
+    if event.name.is_empty() || event.name == "persistState" || event.name == "exit" || !(event.data is .Object { .. } || event.data is .Null) {
         fail apify_client.ActorError { message: "Invalid platform event" }
+    }
+    if event.name == "statusMessage" {
+        let .Some(message) = (event.data.get("message") ?? .Null).as_str() else {
+            fail apify_client.ActorError { message: "Missing status message" }
+        }
+        actor.events.pending_message = .Some(message)
+        actor.events.terminal = (event.data.get("isStatusMessageTerminal") ?? .Null).as_bool() ?? false
     }
     emit_event(mut actor, event)
     if event.name == "migrating" || event.name == "aborting" {
         actor.migrating = event.name == "migrating"
         finish_events(mut actor, event.name == "migrating")
     }
+}
+
+priv fn apply_platform_events(mut actor: Actor)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    if actor.events.pending_message is .Some(message) {
+        let text = message.clone()
+        let terminal = actor.events.terminal
+        actor.set_status_message(text, terminal)?
+        actor.events.pending_message = .None
+    }
+    if actor.events.finished {
+        if actor.migrating && actor.is_at_home() {
+            let _ = actor.reboot()?
+        } else {
+            let _ = actor.finish()?
+        }
+    }
+}
+
+/// Forward status messages, then finish a graceful abort or request a new container on migration.
+pub fn Actor.process_event(mut actor: Actor, json: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    actor.handle_event(json)?
+    apply_platform_events(mut actor)?
+}
+
+pub fn Actor.read_platform_event(mut actor: Actor, mut socket: http.WsConn, timeout_ms: u64 = 5000) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let count = actor.read_events(mut socket, 1, timeout_ms)?
+    apply_platform_events(mut actor)?
+    count == 1
 }

@@ -1,6 +1,6 @@
 namespace apify_sdk
 
-/// One Actor run. Each push finishes before returning, so exit has nothing to flush.
+/// One Actor run. Use finish for managed platform shutdown.
 pub struct Actor {
     priv client: Option<apify_client.ApifyClient>
     priv directory: str
@@ -31,6 +31,13 @@ pub fn Actor.init() -> Actor needs { std.sys.Env } fails { apify_client.ActorErr
     let actor = init_actor(home, directory, key)?
     let memoize = std.os.env("APIFY_AUTO_MEMOIZE_CHILD_RUNS") ?? "false"
     actor.auto_memoize = memoize == "1" || memoize == "true"
+    if (try std.os.env("APIFY_PERSIST_STATE_INTERVAL_MILLIS")) is .Ok(raw) {
+        let interval = std.num.parse_u64(raw) ?? 0
+        if interval == 0 || interval > u64.MAX / 1_000_000 {
+            fail apify_client.ActorError { message: "Invalid persistence interval" }
+        }
+        actor.events.interval_ns = interval * 1_000_000
+    }
     actor
 }
 
@@ -79,6 +86,7 @@ pub fn Actor.push_data(actor: Actor, item: std.json.Value)
     }
 }
 
+/// Local cleanup without network I/O. Managed Actors use finish to flush charges and abort linked children.
 pub fn Actor.exit(mut actor: Actor) {
     if actor.closed { return }
     finish_events(mut actor, false)
