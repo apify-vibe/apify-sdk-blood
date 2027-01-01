@@ -9,6 +9,7 @@ pub struct ProxyConfiguration {
     priv authority: str = ""
     priv groups: str = ""
     priv country: str = ""
+    priv subdivision: str = ""
 }
 
 /// Custom HTTP(S) proxy endpoints. Select in order, reusing a session's first choice.
@@ -40,7 +41,7 @@ priv fn valid_proxy_part(value: str, session: bool) -> bool {
 
 /// Read only run-specific proxy settings, without making a network request.
 /// Supports standard two-letter country codes and explicit group names.
-pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "") -> ProxyConfiguration
+pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "", subdivision_code: str = "") -> ProxyConfiguration
     needs { std.sys.Env } fails { apify_client.ActorError }
 {
     let host = std.os.env("APIFY_PROXY_HOSTNAME") ?? ""
@@ -59,6 +60,15 @@ pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "") -> ProxyC
     if !country_code.is_empty() && (codes.len() != 2 || !std.text.is_ascii_alpha(codes[0]) || !std.text.is_ascii_alpha(codes[1])) {
         fail apify_client.ActorError { message: "Expected a two-letter country code" }
     }
+    if !subdivision_code.is_empty() {
+        if country_code.is_empty() || subdivision_code.len() > 3 {
+            fail apify_client.ActorError { message: "Subdivision requires country and one to three letters or digits" }
+        }
+        let region_bytes: [u8] = subdivision_code
+        for b in region_bytes {
+            if !std.text.is_ascii_alnum(b) { fail apify_client.ActorError { message: "Invalid subdivision code" } }
+        }
+    }
     let selection = ""
     for group in groups {
         if !valid_proxy_part(group, false) { fail apify_client.ActorError { message: "Invalid proxy group" } }
@@ -67,7 +77,8 @@ pub fn ProxyConfiguration.apify(groups: [str], country_code: str = "") -> ProxyC
     }
     let escaped = ""
     std.url.encode_component(mut escaped, password)
-    ProxyConfiguration { authority: "$escaped@$host:$port", groups: selection, country: std.text.ascii_upper_str(country_code) }
+    ProxyConfiguration { authority: "$escaped@$host:$port", groups: selection, country: std.text.ascii_upper_str(country_code),
+        subdivision: std.text.ascii_upper_str(subdivision_code) }
 }
 
 /// Omit the session for round-robin custom selection or a sessionless Apify Proxy URL.
@@ -101,6 +112,7 @@ pub fn ProxyConfiguration.new_url(mut proxy: ProxyConfiguration, session_id: Opt
     if !proxy.country.is_empty() {
         if !user.is_empty() { user.push(",") }
         user.push("country-${proxy.country}")
+        if !proxy.subdivision.is_empty() { user.push("_${proxy.subdivision}") }
     }
     if user.is_empty() { user = "auto" }
     "http://$user:${proxy.authority}"
@@ -110,6 +122,7 @@ pub struct ProxyOptions {
     pub urls: Vec<str> = []
     pub groups: Vec<str> = []
     pub country_code: str = ""
+    pub subdivision_code: str = ""
     pub generator: Option<fn(Option<str>) -> str> = .None
 }
 
@@ -132,13 +145,13 @@ pub fn Actor.create_proxy_configuration(actor: Actor, options: ProxyOptions = Pr
 {
     ensure_open(actor)?
     if !options.urls.is_empty() || options.generator is .Some(_) {
-        if !options.groups.is_empty() || !options.country_code.is_empty() || (!options.urls.is_empty() && options.generator is .Some(_)) {
+        if !options.groups.is_empty() || !options.country_code.is_empty() || !options.subdivision_code.is_empty() || (!options.urls.is_empty() && options.generator is .Some(_)) {
             fail apify_client.ActorError { message: "Use a single proxy source" }
         }
         if options.generator is .Some(callback) { return ProxyConfiguration { generator: .Some(callback) } }
         return ProxyConfiguration.custom(options.urls.clone())?
     }
-    ProxyConfiguration.apify(options.groups, options.country_code)?
+    ProxyConfiguration.apify(options.groups, options.country_code, options.subdivision_code)?
 }
 
 /// Contains credentials. Keep this value out of logs.
@@ -151,6 +164,7 @@ pub struct ProxyInfo {
     pub session_id: Option<str>
     pub groups: Vec<str>
     pub country_code: str
+    pub subdivision_code: str
 }
 
 pub fn ProxyConfiguration.new_proxy_info(mut proxy: ProxyConfiguration, session_id: Option<str> = .None) -> ProxyInfo
@@ -169,5 +183,38 @@ pub fn ProxyConfiguration.new_proxy_info(mut proxy: ProxyConfiguration, session_
     let groups = [part.clone() for part in proxy.groups.split("+") if !part.is_empty()]
     let default_port = if parsed.scheme == "https" { 443u16 } else { 80u16 }
     ProxyInfo { url, hostname: parsed.host.clone(), port: parsed.port ?? default_port, username, password,
-        groups, session_id: session_id.clone(), country_code: proxy.country.clone() }
+        groups, session_id: session_id.clone(), country_code: proxy.country.clone(), subdivision_code: proxy.subdivision.clone() }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProxyInput {
+    use_apify_proxy: Option<bool> = .None
+    proxy_urls: Vec<str> = []
+    groups: Option<Vec<str>> = .None
+    apify_proxy_groups: Vec<str> = []
+    country_code: Option<str> = .None
+    apify_proxy_country: str = ""
+    subdivision_code: Option<str> = .None
+    apify_proxy_subdivision: str = ""
+}
+
+pub fn Actor.proxy_from_input(actor: Actor, input: std.json.Value) -> Option<ProxyConfiguration>
+    needs { std.sys.Env } fails { apify_client.ActorError }
+{
+    ensure_open(actor)?
+    let .Ok(config) = try std.json.decode<ProxyInput>(input.encode()) else {
+        fail apify_client.ActorError { message: "Invalid proxy input" }
+    }
+    if config.use_apify_proxy == .Some(false) && config.proxy_urls.is_empty() { return .None }
+    if config.use_apify_proxy == .Some(true) && !config.proxy_urls.is_empty() {
+        fail apify_client.ActorError { message: "Use a single proxy source" }
+    }
+    let options = ProxyOptions {
+        urls: config.proxy_urls.clone()
+        groups: config.groups ?? config.apify_proxy_groups.clone()
+        country_code: config.country_code ?? config.apify_proxy_country.clone()
+        subdivision_code: config.subdivision_code ?? config.apify_proxy_subdivision.clone()
+    }
+    .Some(actor.create_proxy_configuration(options)?)
 }
