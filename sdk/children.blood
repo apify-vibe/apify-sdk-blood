@@ -140,12 +140,17 @@ pub fn Actor.load_child_runs(mut actor: Actor)
     actor.children_loaded = true
 }
 
-pub fn Actor.save_child_runs(actor: Actor)
+/// When true the last start succeeded but the registry still needs a save.
+/// Retry save_child_runs, never the start, before discarding this handle.
+pub fn Actor.child_save_pending(actor: Actor) -> bool { actor.child_save_pending }
+
+pub fn Actor.save_child_runs(mut actor: Actor)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     ensure_run(actor)?
     if !actor.children_loaded { return }
+    actor.child_save_pending = true
     let records = std.json.object()
     for child in actor.children {
         let .Ok(value) = try std.json.Value.parse(std.json.encode(child)) else {
@@ -156,6 +161,7 @@ pub fn Actor.save_child_runs(actor: Actor)
     let registry = std.json.object()
     registry.push("runs", records.finish())
     actor.apify_client()?.set_record(REGISTRY_KEY, registry.finish())?
+    actor.child_save_pending = false
 }
 
 priv fn await_child_slot(mut actor: Actor)
@@ -165,18 +171,24 @@ priv fn await_child_slot(mut actor: Actor)
     if actor.child_limit == 0 { return }
     loop {
         let count: u64 = 0
-        let first: u64 = 0
-        for i in 0..actor.children.len() {
-            if active_child(actor.children[i].status) {
-                if count == 0 { first = i }
-                count += 1
-            }
+        for child in actor.children {
+            if active_child(child.status) { count += 1 }
         }
         if count < actor.child_limit { return }
-        let id = actor.children[first].run_id.clone()
-        let current = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=1")?
-        actor.children[first].status = child_status(current, id)?
-        actor.tick()?
+        // Long-poll once per sweep. Check every other active run without waiting.
+        let wait = 1u64
+        for i in 0..actor.children.len() {
+            if !active_child(actor.children[i].status) { continue }
+            let id = actor.children[i].run_id.clone()
+            let current = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=$wait")?
+            actor.children[i].status = child_status(current, id)?
+            actor.tick()?
+            if !active_child(actor.children[i].status) {
+                count -= 1
+                if count < actor.child_limit { return }
+            }
+            wait = 0
+        }
     }
 }
 
@@ -255,6 +267,7 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         fail apify_client.ActorError { message: "Named or linked child runs require tracking" }
     }
     actor.load_child_runs()?
+    if actor.child_save_pending { actor.save_child_runs()? }
     let existing: Option<u64> = if name is .Some(key) { child_index(actor, key, implicit) } else { .None }
     let index = existing ?? actor.children.len()
     let run = if existing is .Some(i) {
@@ -268,14 +281,17 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         current
     } else {
         await_child_slot(mut actor)?
-        let started = sdk_data(actor, .Post, path, .Some(input.clone()))?
+        let body: Option<std.json.Value> = if input.is_null() { .None } else { .Some(input.clone()) }
+        let started = sdk_data(actor, .Post, path, body)?
         let id = apify_client.storage_segment((started.get("id") ?? .Null).as_str() ?? "")?
         let status = child_status(started, id)?
         actor.children.push(ChildRun { run_id: id, status, run_name: name, implicit,
             abort_with_parent: options.abort_with_parent, checksum: .Some(checksum.clone()) })
         started
     }
-    actor.save_child_runs()?
+    // A failed checkpoint cannot undo a successful POST. Preserve its run ID.
+    let checkpoint = try actor.save_child_runs()
+    actor.child_save_pending = checkpoint is .Err(_)
     if !wait { return run }
     let id = actor.children[index].run_id.clone()
     let start = std.sys.Clock.now()
@@ -283,12 +299,14 @@ priv fn start_child(mut actor: Actor, task: bool, target: str, input: std.json.V
         let elapsed = (std.sys.Clock.now() - start) / 1_000_000_000
         let limit = options.wait_secs ?? u64.MAX
         if elapsed >= limit { break }
-        let duration = std.num.min(60u64, limit - elapsed)
+        // Leave ten seconds for network overhead before the HTTP header timeout.
+        let duration = std.num.min(20u64, limit - elapsed)
         run = sdk_data(actor, .Get, "actor-runs/$id?waitForFinish=$duration")?
         actor.children[index].status = child_status(run, id)?
         actor.tick()?
     }
-    actor.save_child_runs()?
+    let final_save = try actor.save_child_runs()
+    actor.child_save_pending = final_save is .Err(_)
     run
 }
 

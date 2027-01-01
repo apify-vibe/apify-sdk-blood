@@ -35,7 +35,8 @@ pub fn Actor.reboot(mut actor: Actor) -> std.json.Value
     ensure_run(actor)?
     let .Some(client) = actor.client else { fail apify_client.ActorError { message: "Missing platform client" } }
     // Migration or graceful abort may already have sent the final persistence signal.
-    if !actor.events.finished { persist_event(mut actor, false) }
+    if actor.child_save_pending { actor.save_child_runs()? }
+    if !actor.events.finished { actor.handle_event(r#"{"name":"migrating"}"#)? }
     actor.flush_charging()?
     let run = client.reboot(actor.run_id)?
     close_actor(mut actor)

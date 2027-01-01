@@ -51,6 +51,7 @@ test "run transition through reboot signals persistence once and closes the hand
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let actor = fixture_run(std.sys.Net.local_port(listener)?)
+        let _ = actor.on("migrating", record_event)?
         let _ = actor.on("persistState", record_event)?
         scope {
             let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"run1"}}"#)? }
@@ -62,7 +63,7 @@ test "run transition through reboot signals persistence once and closes the hand
         }
         assert actor.closed && !actor.is_at_home()
         actor.exit()
-        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        assert actor.event_state.as_str() == .Some("migrating persistState(true) ")
     }
 }
 
@@ -103,7 +104,7 @@ test "run transition errors reach the caller without closing the handle" {
             let _ = server.join()?
             assert result is .Err(_)
         }
-        assert actor.event_state.as_str() == .Some("persistState(false) ")
+        assert actor.event_state.as_str() == .Some("persistState(true) ")
         assert !actor.closed && actor.is_at_home()
         actor.exit()
     }

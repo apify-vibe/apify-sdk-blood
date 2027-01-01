@@ -123,7 +123,7 @@ test "Actor updates and terminates runs and registers an ad hoc webhook over loo
 }
 
 @timeout(ms: 10000)
-test "Managed events forward status, finish graceful abort and reboot on migration" {
+test "Managed events forward status, permit final charges during graceful abort and reboot on migration" {
     provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
               std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -147,7 +147,14 @@ test "Managed events forward status, finish graceful abort and reboot on migrati
             changed?
             assert message.contains("working") && message.contains("\"isStatusMessageTerminal\":true")
             let _ = actor.on("exit", record_event)?
+            actor.configure_charging(10, fixture_prices(3))?
             actor.process_event(r#"{"name":"aborting"}"#)?
+            assert actor.initialized() && actor.is_aborting()
+            let bill = fork { serve_request(listener, "201 Created", "{}")? }
+            let settled = try actor.charge("page", 1, "final")
+            assert bill.join()?.starts_with("POST /v2/actor-runs/run1/charge HTTP")
+            assert settled?.charged_count == 1
+            assert actor.finish()? == 0 && !actor.is_aborting()
             assert !actor.initialized() && actor.event_state.as_str() == .Some("exit ")
             let next = Actor.loopback(port)
             let _ = next.on("persistState", record_event)?
@@ -178,3 +185,21 @@ test "Event interval configuration, bulk listener removal and explicit default h
 }
 
 priv fn check_default(mut actor: Actor) { assert actor.initialized() }
+
+@timeout(ms: 10000)
+test "Finishing after migration still stops linked children" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.children.push(ChildRun { run_id: "linked", status: "RUNNING", abort_with_parent: true })
+        actor.handle_event(r#"{"name":"migrating"}"#)?
+        scope {
+            let server = fork { serve_request(listener, "200 OK", r#"{"data":{"id":"linked","status":"ABORTED"}}"#)? }
+            let code = try actor.finish()
+            assert server.join()?.starts_with("POST /v2/actor-runs/linked/abort?gracefully=true HTTP")
+            assert code? == 0 && actor.child_runs()[0].status == "ABORTED"
+        }
+    }
+}

@@ -120,16 +120,17 @@ priv fn apply_platform_events(mut actor: Actor)
         actor.set_status_message(text, terminal)?
         actor.events.pending_message = .None
     }
-    if actor.events.finished {
-        if actor.migrating && actor.is_at_home() {
-            let _ = actor.reboot()?
-        } else {
-            let _ = actor.finish()?
-        }
+    if actor.events.finished && actor.migrating && actor.is_at_home() {
+        let _ = actor.reboot()?
     }
 }
 
-/// Forward status messages, then finish a graceful abort or request a new container on migration.
+/// Stop new work on graceful abort. Settle completed work before calling finish.
+pub fn Actor.is_aborting(actor: Actor) -> bool {
+    !actor.closed && actor.events.finished && !actor.migrating
+}
+
+/// Forward status messages and request a new container on platform migration.
 pub fn Actor.process_event(mut actor: Actor, json: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }

@@ -85,7 +85,9 @@ pub fn Actor.finish(mut actor: Actor, code: u8 = 0, message: Option<str> = .None
     actor.final_code = code
     defer actor.exit()
     let charges = try actor.teardown_charging()
-    if !actor.migrating { actor.abort_child_runs()? }
+    // A successful reboot already closed this handle. Explicit finish is terminal
+    // even when a migration notice arrived while the last work was completing.
+    actor.abort_child_runs()?
     charges?
     if message is .Some(text) { actor.set_status_message(text, true)? }
     code

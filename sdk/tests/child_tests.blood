@@ -36,7 +36,7 @@ test "Actor and task starts return immediately and calls poll until the run stop
             let actor_run = try actor.call("actor1", input)
             let actor_pair = actor_server.join()?
             assert actor_pair[0].starts_with("POST /v2/actors/actor1/runs HTTP")
-            assert actor_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=60 HTTP")
+            assert actor_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=20 HTTP")
             assert actor_run?.get("status")?.as_str() == .Some("SUCCEEDED")
             let task_server = fork {
                 let started = serve_request(listener, "201 Created", running)?
@@ -46,7 +46,7 @@ test "Actor and task starts return immediately and calls poll until the run stop
             let task_run = try actor.call_task("task1", input)
             let task_pair = task_server.join()?
             assert task_pair[0].starts_with("POST /v2/actor-tasks/task1/runs HTTP")
-            assert task_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=60 HTTP")
+            assert task_pair[1].starts_with("GET /v2/actor-runs/child?waitForFinish=20 HTTP")
             assert task_run?.get("status")?.as_str() == .Some("SUCCEEDED")
             let children = actor.child_runs()
             assert children.len() == 4 && children[3].status == "SUCCEEDED"
@@ -190,6 +190,65 @@ test "Child tracking stores every run, limits starts, memoizes canonical inputs 
             let second = try actor.child_log("first")
             let updated = after.join()?
             assert second? == "two\n" && updated.contains("\"logBytes\":8")
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "A failed checkpoint after start keeps the child ID and retries only the PUT" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        scope {
+            let server = fork {
+                let _ = serve_request(listener, "404 Not Found", "{}")?
+                let start = serve_request(listener, "201 Created", r#"{"data":{"id":"paid","status":"RUNNING"}}"#)?
+                let write = serve_request(listener, "503 Unavailable", "{}")?
+                [start, write]
+            }
+            let result = try actor.start("other")
+            let seen = server.join()?
+            assert result?.get("id")?.as_str() == .Some("paid")
+            assert seen[0].starts_with("POST ") && seen[0].ends_with("\r\n\r\n")
+            assert seen[1].starts_with("PUT ") && actor.child_save_pending()
+            let save = fork { serve_request(listener, "200 OK", "{}")? }
+            let saved = try actor.save_child_runs()
+            let request = save.join()?
+            saved?
+            assert request.starts_with("PUT ") && request.contains("run:paid")
+            assert !actor.child_save_pending() && actor.child_runs().len() == 1
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "A later child frees a slot while the first child is still running" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+              std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let actor = Actor.loopback(std.sys.Net.local_port(listener)?)
+        actor.configure_children(ChildTracking { max_concurrent: 2 })?
+        actor.children_loaded = true
+        for id in ["first", "second"] {
+            actor.children.push(ChildRun { run_id: id.clone(), status: "RUNNING", abort_with_parent: false })
+        }
+        scope {
+            let server = fork {
+                let first = serve_request(listener, "200 OK", r#"{"data":{"id":"first","status":"RUNNING"}}"#)?
+                let second = serve_request(listener, "200 OK", r#"{"data":{"id":"second","status":"SUCCEEDED"}}"#)?
+                let start = serve_request(listener, "201 Created", r#"{"data":{"id":"third","status":"READY"}}"#)?
+                let _ = serve_request(listener, "200 OK", "{}")?
+                [first, second, start]
+            }
+            let result = try actor.start_task("task")
+            let seen = server.join()?
+            assert result?.get("id")?.as_str() == .Some("third")
+            assert seen[0].contains("first?waitForFinish=1") && seen[1].contains("second?waitForFinish=0")
+            assert seen[2].starts_with("POST /v2/actor-tasks/task/runs ")
+            assert actor.child_runs()[0].status == "RUNNING"
         }
     }
 }

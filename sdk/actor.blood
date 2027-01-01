@@ -9,6 +9,7 @@ pub struct Actor {
     priv run_id: str = ""
     priv loopback_port: Option<u16> = .None
     priv children: Vec<ChildRun> = []
+    priv child_save_pending: bool = false
     priv children_loaded: bool = false
     priv track_children: bool = true
     priv auto_memoize: bool = false
