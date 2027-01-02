@@ -183,7 +183,7 @@ class LiveVerifyTests(unittest.TestCase):
         self.assertEqual(lines, [*READS, "PASS remove-price", f"FAIL unpublished still public {name}"])
         [before, free] = platform.actors["act1"]["pricingInfos"]
         self.assertEqual(before, paid)
-        self.assertEqual((free["pricingModel"], free["apifyMarginPercentage"], free["createdAt"]), ("FREE", 0.2, free["startedAt"]))
+        self.assertEqual((free["pricingModel"], free["apifyMarginPercentage"], free["createdAt"]), ("FREE", 0, free["startedAt"]))
         self.assertGreater(free["startedAt"], paid["startedAt"])
         done = ["PASS remove-price", "PASS unpublished", *CLEANUP[:2], "PASS cleanup-actor"]
         for prices, changes in (((paid, free), 0), ((), 0), ((paid,), 1)):

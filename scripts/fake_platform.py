@@ -284,7 +284,11 @@ class Handler(BaseHTTPRequestHandler):
                 del platform.actors[key]
                 return self.reply(204)
             if self.command == "PUT":
-                actor.update(json.loads(raw))
+                change = json.loads(raw)
+                needed = {"pricingModel", "apifyMarginPercentage", "createdAt", "startedAt"}
+                if not change["pricingInfos"] or any(needed - price.keys() for price in change["pricingInfos"]):
+                    return self.reply(400, {"error": {"message": "SECRET"}})
+                actor.update(change)
             return self.data({"id": key, "name": actor["name"], "isPublic": actor["isPublic"], "pricingInfos": actor.get("pricingInfos", [])})
         if rest[1] == "builds" and self.command == "POST":
             build = platform.new_id("build")

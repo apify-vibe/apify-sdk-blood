@@ -411,8 +411,9 @@ def remove_charge(api, report, user):
         price = last_price(actor) if actor else None
         if price and price["pricingModel"] != "FREE":
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            free = {"pricingModel": "FREE", "apifyMarginPercentage": price["apifyMarginPercentage"], "createdAt": now, "startedAt": now}
-            # The list replaces the old one, so the records that are there go along.
+            # The record that Apify accepted on 2027-01-02. It answers 400 if the list is empty or a record lacks a field.
+            free = {"pricingModel": "FREE", "apifyMarginPercentage": 0, "createdAt": now, "startedAt": now}
+            # The list replaces the old one, so the records that are there go along as they came.
             status, _ = api.call("PUT", f"actors/{actor['id']}", {"pricingInfos": [*actor["pricingInfos"], free]})
             # The answer can get lost, so the Actor itself decides.
             expect(last_price(find())["pricingModel"] == "FREE", f"HTTP {status}" if status >= 300 else "failed")
