@@ -11,6 +11,9 @@ priv layer ProbeApp: http.App {
     }
 }
 
+/// The exit code of the mode `read` if Apify Proxy refuses the access. scripts/live_verify.py knows it too.
+priv const PROXY_REFUSED: u8 = 3
+
 /// The areas in their order, and whether they work with local files too.
 priv const AREAS: [(str, bool); 21] = [
     ("input", true),
@@ -206,13 +209,26 @@ priv fn run_wait(mut actor: apify_sdk.Actor)
     let _ = actor.finish()?
 }
 
-priv fn run_mode(mut actor: apify_sdk.Actor)
+/// The access to Apify Proxy from outside the platform. Returns whether the proxy answered and refused it.
+/// The first call finds out on its own if the password can't be read, because the second returns `.None` for that too.
+priv fn proxy_refuses(actor: apify_sdk.Actor) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    expect(actor.initialize_proxy(apify_sdk.ProxyOptions {}, false)? is .Some(_))?
+    actor.initialize_proxy()? is .None
+}
+
+priv fn run_mode(mut actor: apify_sdk.Actor, mut refused: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
     fails { apify_client.ActorError, std.sys.IoError }
 {
     let input = actor.get_input()?
     // Works outside of a run, where nothing can be prepared.
-    if text_of(input, "mode") == "read" { return expect(actor.initialize_proxy()? is .Some(_))? }
+    if text_of(input, "mode") == "read" {
+        refused = proxy_refuses(actor)?
+        return
+    }
     actor.prepare()?
     match text_of(input, "mode") {
         "main" => run_main(mut actor, input)?
@@ -228,15 +244,19 @@ priv fn run_mode(mut actor: apify_sdk.Actor)
 }
 
 /// scripts/test_live_verify.py imitates the platform on a port of its own for each run. That works only without a token.
+/// Outside a run the Actor is always a real local one, because a loopback Actor counts as one on the platform.
 priv fn open_actor() -> apify_sdk.Actor needs { std.sys.Env } fails { apify_client.ActorError } {
-    if offline_port() is .Some(port) { return apify_sdk.Actor.loopback(port, std.os.env("ACTOR_RUN_ID") ?? "") }
+    let run_id = std.os.env("ACTOR_RUN_ID") ?? ""
+    if !run_id.is_empty() && offline_port() is .Some(port) { return apify_sdk.Actor.loopback(port, run_id) }
     apify_sdk.Actor.init()?
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup } {
         let .Ok(actor) = try open_actor() else { return 1 }
-        let done: Option<()> = try run_mode(mut actor)
+        let refused = false
+        let done: Option<()> = try run_mode(mut actor, mut refused)
+        if refused { return PROXY_REFUSED }
         if done is .Some(_) { return 0 }
         std.sys.Stdio.eprintln("The probe failed")
         1

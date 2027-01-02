@@ -4,7 +4,8 @@ With --write it creates a temporary private Actor from live/, builds it, starts 
 it again. The output has only fixed words, HTTP status codes and the random name of this test.
 
 A charge that costs money needs an Actor with a price, and only a person gives it one and publishes it:
---prepare-charge creates it, --charge runs it once, and --remove-charge deletes it after it was unpublished.
+--prepare-charge creates it, --charge runs it once, and --remove-charge takes its price away and deletes it after it
+was unpublished.
 """
 import json
 import os
@@ -17,6 +18,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,7 +35,10 @@ AREAS = ("input", "environment", "status", "log", "default-storages", "dataset",
 CAN_SKIP = ("paid-charge", "migration")
 # The probe names its steps in its source, so nothing else can get into the output.
 STEPS = {step for path in (ROOT / "live").glob("*.blood") for step in re.findall(r'step = "([a-z-]+)"', path.read_text())}
-REASONS = ("unexpected result", "failed", "missing", "timed out")
+REASONS = ("unexpected result", "failed", "missing", "timed out", "refused", "still public")
+PLAN_LIMIT = "the plan has no access to Apify Proxy from outside the platform"
+# The exit code of the probe if Apify Proxy refuses the access. live/main.blood has it too.
+PROXY_REFUSED = 3
 STORAGES = (("datasets", "-ds"), ("key-value-stores", "-kv"), ("request-queues", "-rq"))
 ENDED = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
 MEMORY_MB = 512
@@ -47,6 +52,10 @@ WAIT_S = 0 if OFFLINE else 30
 
 class Failed(Exception):
     """Carries a reason that is safe to print."""
+
+
+class Skipped(Exception):
+    """Carries the reason why a step proves nothing here. It is safe to print."""
 
 
 # The API answered in a form that nobody expected. The message could quote it.
@@ -112,7 +121,8 @@ class Report:
 
     def line(self, result, area, *details):
         words = " ".join((result, area, *details))
-        allowed = rf"(PASS|SKIP) [a-z-]+|FAIL [a-z-]+( at [a-z-]+)?( (HTTP [1-5]\d\d|{'|'.join(REASONS)}))?( ({NAME}))?"
+        failed = rf"FAIL [a-z-]+( at [a-z-]+)?( (HTTP [1-5]\d\d|{'|'.join(REASONS)}))?( ({NAME}))?"
+        allowed = rf"(PASS|SKIP) [a-z-]+|SKIP read-proxy {PLAN_LIMIT}|{failed}"
         if not re.fullmatch(allowed, words):
             result, words = "FAIL", "FAIL output failed"
         self.failures += result == "FAIL"
@@ -124,6 +134,9 @@ class Report:
             value = work()
         except Failed as error:
             self.line("FAIL", area, str(error), *details)
+            return None
+        except Skipped as why:
+            self.line("SKIP", area, str(why))
             return None
         except UNEXPECTED:
             self.line("FAIL", area, "unexpected result", *details)
@@ -148,8 +161,8 @@ def source_files(for_charge=False):
     files[".actor/Dockerfile"] = dockerfile.replace("ARG PROGRAM=example.main\n", "ARG PROGRAM=live_probe.main\n")
     actor = {"actorSpecification": 1, "name": "blood-sdk-verify", "version": "0.1", "dockerfile": "./Dockerfile"}
     if for_charge:
-        actor.update(name=CHARGE_NAME, input="./input_schema.json", readme="./README.md")
-        for name in ("README.md", "input_schema.json"):
+        actor.update(name=CHARGE_NAME, input="./input_schema.json", output="./output_schema.json", readme="./README.md")
+        for name in ("README.md", "input_schema.json", "output_schema.json"):
             files[f".actor/{name}"] = (ROOT / "live/charge" / name).read_text()
     files[".actor/actor.json"] = json.dumps(actor)
     return [{"name": name, "format": "TEXT", "content": text} for name, text in files.items()]
@@ -170,9 +183,17 @@ def wait_for(api, path, limit_s):
 def read_checks(api, report):
     """Changes nothing. Returns the name of the user, which is never printed."""
     def user():
-        name = api.data("GET", "users/me").get("username")
+        found = api.data("GET", "users/me")
+        name = found.get("username")
         expect(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name))
-        return name
+        return found
+
+    def has_plan_limit():
+        """Only if the API says so. Apify Proxy can refuse for other reasons, such as a wrong password."""
+        try:
+            return account["effectivePlatformFeatures"]["PROXY_EXTERNAL_ACCESS"]["isEnabled"] is False
+        except UNEXPECTED:
+            return False
 
     def leftovers():
         for kind, query in (("actors", "my=1&"), *((kind, "") for kind, _ in STORAGES)):
@@ -199,12 +220,14 @@ def read_checks(api, report):
                                       capture_output=True, timeout=60)
             except (OSError, subprocess.TimeoutExpired):
                 raise Failed("failed") from None
+            if done.returncode == PROXY_REFUSED:
+                raise Skipped(PLAN_LIMIT) if has_plan_limit() else Failed("refused")
             expect(done.returncode == 0)
 
-    name = report.check("read-token", user)
+    account = report.check("read-token", user)
     report.check("read-storages", leftovers)
     report.check("read-proxy", proxy)
-    return name
+    return account and account["username"]
 
 
 def create_actor(api, name, user, for_charge=False):
@@ -376,12 +399,31 @@ def charge(api, report, user):
 
 
 def remove_charge(api, report, user):
-    def is_private():
-        actor = api.find(f"actors/{user}~{CHARGE_NAME}")
-        expect(not actor or actor.get("isPublic") is False)
+    """Apify refuses to unpublish or delete an Actor with a price, so the price goes first."""
+    def find():
+        return api.find(f"actors/{user}~{CHARGE_NAME}")
+
+    def last_price(actor):
+        return max(actor.get("pricingInfos") or [], key=lambda price: price["startedAt"], default=None)
+
+    def remove_price():
+        actor = find()
+        price = last_price(actor) if actor else None
+        if price and price["pricingModel"] != "FREE":
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            free = {"pricingModel": "FREE", "apifyMarginPercentage": price["apifyMarginPercentage"], "createdAt": now, "startedAt": now}
+            # The list replaces the old one, so the records that are there go along.
+            status, _ = api.call("PUT", f"actors/{actor['id']}", {"pricingInfos": [*actor["pricingInfos"], free]})
+            # The answer can get lost, so the Actor itself decides.
+            expect(last_price(find())["pricingModel"] == "FREE", f"HTTP {status}" if status >= 300 else "failed")
         return True
 
-    if report.check("unpublished", is_private, CHARGE_NAME):
+    def is_private():
+        actor = find()
+        expect(not actor or actor.get("isPublic") is False, "still public")
+        return True
+
+    if report.check("remove-price", remove_price, CHARGE_NAME) and report.check("unpublished", is_private, CHARGE_NAME):
         stop_actor(api, report, CHARGE_NAME, user)
         report.check("cleanup-actor", lambda: delete(api, f"actors/{user}~{CHARGE_NAME}"), CHARGE_NAME)
 

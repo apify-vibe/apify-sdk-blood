@@ -115,8 +115,10 @@ class CannedRun(Run):
 
 class Platform:
     """`faults` maps a method and a path pattern to a status, or to None for a lost answer. Each is used once."""
-    def __init__(self, probe, paid=False, canned=None, faults=None, build_status="SUCCEEDED"):
+    def __init__(self, probe, paid=False, canned=None, faults=None, build_status="SUCCEEDED", external=True, refuses=False):
         self.probe, self.paid, self.canned, self.build_status = probe, paid, canned, build_status
+        # Whether the plan has access to Apify Proxy from outside, and whether the proxy refuses it anyway.
+        self.external, self.refuses = external, refuses
         self.faults = dict(faults or {})
         self.lock = threading.RLock()
         self.serial = 0
@@ -193,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.path.startswith("http://"):
-            return self.reply(200, {"connected": "Proxy-Authorization" in self.headers})
+            allowed = self.run or (self.platform.external and not self.platform.refuses)
+            return self.reply(200, {"connected": bool(allowed and "Proxy-Authorization" in self.headers), "connectionError": "SECRET"})
         if url.path == "/events":
             return self.events()
         self.query = {key: values[0] for key, values in parse_qs(url.query).items()}
@@ -241,7 +244,8 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, parts, raw):
         head, rest = parts[0], parts[1:]
         if parts == ["users", "me"]:
-            return self.data({"username": USER, "proxy": {"password": "SECRETpassword"}})
+            return self.data({"username": USER, "proxy": {"password": "SECRETpassword"},
+                              "effectivePlatformFeatures": {"PROXY_EXTERNAL_ACCESS": {"isEnabled": self.platform.external}}})
         if head in KINDS:
             return self.storage(head, rest, raw)
         with self.platform.lock:
@@ -272,10 +276,16 @@ class Handler(BaseHTTPRequestHandler):
         if not key:
             return self.reply(404, {"error": {}})
         if len(rest) == 1:
+            actor = platform.actors[key]
+            prices = actor.get("pricingInfos", [])
             if self.command == "DELETE":
+                if prices and prices[-1]["pricingModel"] != "FREE":
+                    return self.reply(400, {"error": {"message": "SECRET"}})
                 del platform.actors[key]
                 return self.reply(204)
-            return self.data({"id": key, "name": platform.actors[key]["name"], "isPublic": platform.actors[key]["isPublic"]})
+            if self.command == "PUT":
+                actor.update(json.loads(raw))
+            return self.data({"id": key, "name": actor["name"], "isPublic": actor["isPublic"], "pricingInfos": actor.get("pricingInfos", [])})
         if rest[1] == "builds" and self.command == "POST":
             build = platform.new_id("build")
             platform.builds[build] = {"id": build, "actId": key, "status": platform.build_status}
@@ -342,9 +352,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def storage(self, kind, rest, raw):
         platform = self.platform
-        if not self.run and rest == ["kv", "records", "INPUT"]:
-            # The check of the proxy runs outside of any run.
-            return self.reply(200, {"mode": "read"})
         if not rest:
             if self.command == "GET":
                 return self.listing([{"id": key, "name": item["name"]} for key, item in platform.stores[kind].items() if item["name"]])

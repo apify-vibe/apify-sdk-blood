@@ -35,6 +35,7 @@ class LiveVerifyTests(unittest.TestCase):
         """Runs the script against a fresh fake platform. Nothing may stay behind, and nothing secret may be printed."""
         migration = options.pop("migration", False)
         prepare = options.pop("prepare", None)
+        password = options.pop("password", "SECRETpassword")
         platform = Platform(PROBE, **options)
         self.addCleanup(platform.close)
         if prepare:
@@ -42,6 +43,7 @@ class LiveVerifyTests(unittest.TestCase):
         port = platform.server.server_port
         env = {"PATH": os.environ["PATH"], "HOME": "/tmp", "VERIFY_PROBE": PROBE, "VERIFY_OFFLINE_API": f"http://127.0.0.1:{port}",
                "VERIFY_OFFLINE_PORT": str(port), "APIFY_PROXY_HOSTNAME": "127.0.0.1", "APIFY_PROXY_PORT": str(port),
+               "APIFY_PROXY_PASSWORD": password,
                **({"VERIFY_MIGRATION": "1"} if migration else {})}
         done = subprocess.run([sys.executable, "-B", str(SCRIPT), *flags], env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(done.stderr, "")
@@ -143,6 +145,10 @@ class LiveVerifyTests(unittest.TestCase):
         self.assertEqual((actor["name"], actor["isPublic"], actor["actorPermissionLevel"]), (name, False, "LIMITED_PERMISSIONS"))
         files = {item["name"]: item["content"] for item in actor["versions"][0]["sourceFiles"]}
         self.assertLessEqual({".actor/README.md", ".actor/input_schema.json"}, files.keys())
+        # Apify Store takes no Actor without an output schema.
+        self.assertEqual(json.loads(files[".actor/actor.json"])["output"], "./output_schema.json")
+        [output] = json.loads(files[".actor/output_schema.json"])["properties"].values()
+        self.assertEqual(output["template"], "{{links.apiDefaultKeyValueStoreUrl}}/records/REPORT")
 
         def publish(platform, public=True):
             platform.actors["act1"] = {**actor, "isPublic": public}
@@ -154,16 +160,57 @@ class LiveVerifyTests(unittest.TestCase):
         # Without a price there is nothing to prove.
         lines, _ = self.verify("--charge", prepare=publish, left_over=1)
         self.assertIn("FAIL paid-charge failed", lines)
-        lines, _ = self.verify("--remove-charge", prepare=publish, left_over=1)
-        self.assertEqual(lines[-1], f"FAIL unpublished unexpected result {name}")
-        lines, _ = self.verify("--remove-charge", prepare=lambda platform: publish(platform, public=False))
-        self.assertEqual(lines[-4:], ["PASS unpublished", *CLEANUP[:2], "PASS cleanup-actor"])
         lines, _ = self.verify("--charge", paid=True)
         self.assertEqual(lines[-3:], [f"FAIL start-run missing {name}", *CLEANUP[:2]])
         # The run started, but nobody heard of it.
         lines, platform = self.verify("--charge", paid=True, prepare=publish, left_over=1, faults={r"POST actors/\w+/runs": None})
         self.assertEqual(lines[-3:], [f"FAIL start-run failed {name}", *CLEANUP[:2]])
         self.assertEqual(len(platform.runs), 1)
+
+    def test_the_price_goes_before_the_actor(self):
+        name = live_verify.CHARGE_NAME
+        paid = {"pricingModel": "PAY_PER_EVENT", "apifyMarginPercentage": 0.2, "createdAt": "2027-01-01T00:00:00.000Z",
+                "startedAt": "2027-01-01T00:00:00.000Z", "pricingPerEvent": {"actorChargeEvents": {"probe": {"eventPriceUsd": 0.01}}}}
+
+        def actor(public, *prices):
+            return lambda platform: platform.actors.update(act1={"name": name, "isPublic": public, "pricingInfos": list(prices)})
+
+        def puts(platform):
+            return [where for where, _ in platform.calls if where.startswith("PUT ")]
+
+        # The first call makes it free. It stays until a person has unpublished it.
+        lines, platform = self.verify("--remove-charge", prepare=actor(True, paid), left_over=1)
+        self.assertEqual(lines, [*READS, "PASS remove-price", f"FAIL unpublished still public {name}"])
+        [before, free] = platform.actors["act1"]["pricingInfos"]
+        self.assertEqual(before, paid)
+        self.assertEqual((free["pricingModel"], free["apifyMarginPercentage"], free["createdAt"]), ("FREE", 0.2, free["startedAt"]))
+        self.assertGreater(free["startedAt"], paid["startedAt"])
+        done = ["PASS remove-price", "PASS unpublished", *CLEANUP[:2], "PASS cleanup-actor"]
+        for prices, changes in (((paid, free), 0), ((), 0), ((paid,), 1)):
+            lines, platform = self.verify("--remove-charge", prepare=actor(False, *prices))
+            self.assertEqual((lines[len(READS):], len(puts(platform))), (done, changes))
+        # The change worked and only its answer got lost.
+        lines, _ = self.verify("--remove-charge", prepare=actor(False, paid), faults={r"PUT actors/\w+": None})
+        self.assertEqual(lines[len(READS):], done)
+        lines, _ = self.verify("--remove-charge", prepare=actor(False, paid), faults={r"PUT actors/\w+": 400}, left_over=1)
+        self.assertEqual(lines[len(READS):], [f"FAIL remove-price HTTP 400 {name}"])
+        # Nothing to remove.
+        lines, _ = self.verify("--remove-charge")
+        self.assertEqual(lines[len(READS):], done)
+
+    def test_a_plan_without_external_proxy_access_does_not_fail_the_run(self):
+        limit = "SKIP read-proxy the plan has no access to Apify Proxy from outside the platform"
+        lines, _ = self.verify(external=False)
+        self.assertEqual(lines, [*READS[:2], limit])
+        lines, _ = self.verify("--write", external=False, canned=canned())
+        self.assertEqual(lines[2:4], [limit, "PASS create-actor"])
+        # Anything else is an error: another refusal, a missing password, or an account that can't be read.
+        lines, _ = self.verify(refuses=True)
+        self.assertEqual(lines, [*READS[:2], "FAIL read-proxy refused"])
+        lines, _ = self.verify(external=False, password="")
+        self.assertEqual(lines, [*READS[:2], "FAIL read-proxy unexpected result"])
+        lines, _ = self.verify(external=False, faults={"GET users/me": 500})
+        self.assertEqual(lines, ["FAIL read-token HTTP 500", "PASS read-storages", "FAIL read-proxy refused"])
 
     def test_the_launcher_keeps_the_token_out_of_builds_and_arguments(self):
         with tempfile.TemporaryDirectory() as folder:

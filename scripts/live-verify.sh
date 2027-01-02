@@ -7,7 +7,7 @@
 # The charge that costs money needs an Actor that a person gives a price and publishes. See live/README.md.
 #   --prepare-charge                 create and build that Actor, private and without a price
 #   --charge                         run it once and check that the platform counted one event
-#   --remove-charge                  delete it after it was unpublished
+#   --remove-charge                  make it free, and delete it after it was unpublished
 #
 # The token goes by name into the running container, never into a build, a file or the output.
 set +x

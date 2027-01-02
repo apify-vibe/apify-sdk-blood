@@ -1,0 +1,11 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "BLOOD SDK charge test",
+    "properties": {
+        "report": {
+            "type": "string",
+            "title": "Report",
+            "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/REPORT"
+        }
+    }
+}
