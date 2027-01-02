@@ -1,6 +1,8 @@
 # Apify SDK for BLOOD
 
-**This is an unofficial, pre-alpha SDK.** Its API can change. The client uses BLOOD's unaudited TLS implementation. Keep it off production traffic.
+This unofficial experimental fork of the SDK from [Crawlee in BLOOD](https://github.com/apify-vibe/crawlee-blood) uses the [Apache-2.0 license](LICENSE). See [NOTICE](NOTICE) for credits to Crawlee and Apify. Apify's Rust client and SDK informed the design.
+
+**BLOOD is pre-alpha. Its cryptography and TLS implementations are unaudited.** The SDK's API can change. Keep it off production traffic.
 
 Build an [Apify Actor](https://docs.apify.com/platform/actors) that reads input, writes datasets, queues requests, and responds to platform events. Start with the [example Actor](.actor/README.md) or check the [feature inventory](docs/coverage.md) against the JavaScript and Python SDKs.
 
@@ -73,23 +75,29 @@ Use `actor.set_read_retries(n)?` to retry HTTP 502, 503 and 504 responses to SDK
 
 `apify_sdk.ProxyConfiguration.custom(urls)?` takes a list of HTTP or HTTPS proxy URLs. Call `config.new_url()?` for round-robin selection or `config.new_url(.Some("session1"))?` to reuse an endpoint. The configuration remembers each session for its lifetime.
 
-`apify_sdk.ProxyConfiguration.apify(groups, country_code)?` builds [Apify Proxy](https://docs.apify.com/proxy) URLs using the run's proxy hostname, port and password. Without these settings it uses `proxy.apify.com:8000`. A `password` argument overrides `APIFY_PROXY_PASSWORD`. Group names accept ASCII letters, digits, dots, underscores and tildes. Pass an empty list and an empty country code for automatic selection. This supports two-letter countries and [session IDs](https://docs.apify.com/sdk/python/reference/class/ProxyConfiguration) of up to 50 letters, digits, dots, underscores or tildes. URLs can contain credentials. Keep them out of logs. The caller supplies the URL to a proxy-capable transport.
+`apify_sdk.ProxyConfiguration.apify(groups, country_code)?` builds [Apify Proxy](https://docs.apify.com/proxy) URLs using the run's proxy hostname, port, and password. Only the host and port default to `proxy.apify.com:8000`. Supply a password through the `password` argument or `APIFY_PROXY_PASSWORD`. The argument takes precedence. Group names accept ASCII letters, digits, dots, underscores, and tildes. Pass an empty list and an empty country code for automatic selection. This supports two-letter countries and [session IDs](https://docs.apify.com/sdk/python/reference/class/ProxyConfiguration) of up to 50 letters, digits, dots, underscores, or tildes. URLs can contain credentials. Keep them out of logs. The caller supplies the URL to a proxy-capable transport.
 
-These calls send nothing. `actor.initialize_proxy(options)?` also does what the JavaScript and Python SDKs do on startup. If there is no password, it reads it from the account of the current token. Then it asks Apify Proxy whether the account can use the selected groups. If not, or if there is no password, a run on the platform fails. A local run logs a warning and gets `.None`, which means that it goes on without a proxy. If the check gets no answer in two attempts of four seconds each, the run keeps the proxy. Pass `check_access: false` to skip the check. `APIFY_PROXY_STATUS_URL` changes its address.
+These calls send nothing. If you call `actor.initialize_proxy(options)?` without a password, the SDK looks it up using the current token. Then it asks Apify Proxy whether the account can use the selected groups. If not, or if there is no password, a run on the platform fails. A local run logs a warning and gets `.None`, which means that it goes on without a proxy. If the check gets no answer in two attempts of four seconds each, the run keeps the proxy. Pass `check_access: false` to skip the check. `APIFY_PROXY_STATUS_URL` changes its address.
 
-For the proxy field of an Actor input, use `actor.proxy_from_input(field)?`, or pass the result of `ProxyOptions.from_input(field)?` to `initialize_proxy`. Null fields count as absent. If `useApifyProxy` is true, the SDK ignores `proxyUrls`, and if it is false, it ignores the Apify Proxy fields, like the Python SDK. Without `useApifyProxy`, an input with both is an error.
+For the proxy field of an Actor input, use `actor.proxy_from_input(field)?`, or pass the result of `ProxyOptions.from_input(field)?` to `initialize_proxy`. Null fields count as absent. If `useApifyProxy` is true, the SDK ignores `proxyUrls`, and if it is false, it ignores the Apify Proxy fields. Without `useApifyProxy`, an input with both is an error.
 
 Use `ProxyConfiguration.tiered(urls)?` to group custom URLs by tier. Pass a zero-based tier to `new_proxy_info(tier, session_id)?`. Each tier rotates independently and keeps its own session assignments.
 
 ## Charges and run transitions
 
-Call `actor.prepare()?` before writing platform data to restore child runs, prices and event counts. `Actor.main` does this for you. `load_charging()` reads `APIFY_ACTOR_PRICING_INFO`, `APIFY_CHARGED_ACTOR_EVENT_COUNTS`, and `ACTOR_MAX_TOTAL_CHARGE_USD` without fetching the run (falling through on `STANDBY` runs when `pricingModel` is absent), merges persisted `APIFY_ACTOR_CHARGING_STATE` counts on platform pay-per-event runs, and resolves multi-tenant Actor `pricingInfos` by selecting the latest entry with `startedAt <= now`. A missing spending limit allows up to `u64.MAX` microdollars. An explicit zero permits only free events. The SDK parses decimal and scientific-notation USD amounts (such as `1e-6` or `1.5e-5`), rounds a spending limit down to whole microdollars, and rejects prices with non-zero sub-microdollar digits. Default dataset writes reserve their full cost before submission. `push_data_with_charging` can submit a smaller batch and charge an explicit event (or report `apify-default-dataset-item` limit exhaustion when `event_name` is empty).
+Call `actor.prepare()?` before writing platform data to restore child runs, prices, and event counts. `Actor.main` does this for you.
+
+`load_charging()` can read prices, counts, and the budget from `APIFY_ACTOR_PRICING_INFO`, `APIFY_CHARGED_ACTOR_EVENT_COUNTS`, and `ACTOR_MAX_TOTAL_CHARGE_USD`. For pay-per-event runs on the platform, it merges counts from `APIFY_ACTOR_CHARGING_STATE`. For `STANDBY` runs without a pricing model, it can fetch pricing and select the latest multi-tenant entry whose `startedAt` has passed.
+
+A missing spending limit allows up to `u64.MAX` microdollars. An explicit zero permits only free events in a single-tenant run. The SDK accepts decimal and scientific notation in USD, rounds the budget down to whole microdollars, and rejects prices with nonzero sub-microdollar digits.
+
+When a single-tenant run meters default dataset items, a regular write reserves the full batch cost before submission. Use `push_data_with_charging` to submit the affordable portion. A named event charge follows a successful write. With an empty `event_name`, the result can report that you reached the `apify-default-dataset-item` limit.
 
 For offline testing, set `ACTOR_TEST_PAY_PER_EVENT=true` and optionally `ACTOR_MAX_TOTAL_CHARGE_USD`. The SDK simulates one dollar per named event in memory. Ordinary local runs store the data and charge nothing.
 
-1. To configure a budget manually instead of loading prices, call `actor.configure_charging(remaining_microusd, prices)?` once. Supply the available budget and a `Map<str, u64>` of positive event prices in millionths of a US dollar. The [charge endpoint](https://docs.apify.com/api/v2/post-charge-run) does not enforce the user's budget. Account for earlier charges and other spending yourself.
-2. Call `actor.charge(event_name, count, idempotency_key, request_id)?` with a unique key for each batch across the run. Supply a request ID for multi-tenant Server Actors (which bill flat and tiered events per caller and skip unknown events without calling `/charge`). For a metered event, work only on the returned `charged_count` units. Ordinary local runs and other pricing models return zero because no charge applies. `actor.remaining_microusd()` includes the effect of pending reservations.
-3. Use a single writer. Before submitting, durably record the key and planned cost. The SDK reserves both before sending and keeps the reservation on error because the outcome may be unknown. It never retries a charge automatically. Even a rejected dataset write keeps its reservation until you reconcile it. The idempotency key expires after **three minutes**. After a failure or restart, reconcile the run's charges before resuming. In-memory reservations and keys disappear on restart. Reusing an expired key can double-charge the user.
+1. To configure a budget manually instead of loading prices, call `actor.configure_charging(remaining_microusd, prices)?` once. Supply the available budget and a `Map<str, u64>` of positive event prices in millionths of a US dollar. Account for earlier charges and other spending yourself.
+2. Call `actor.charge(event_name, count, idempotency_key, request_id)?` with a unique key per batch. For multi-tenant Server Actors, supply a request ID for flat or tiered events. With a loaded catalog, the SDK skips unknown events. For a metered event, perform only the returned `charged_count` units of work. Ordinary local runs and other pricing models return zero.
+3. Use a single writer. Record the key and planned cost durably before sending. The SDK reserves the key in memory and, for single-tenant charges, deducts the reserved cost from `actor.remaining_microusd()`. It keeps reservations on error, including after a rejected metered dataset write. The SDK never retries a charge automatically. After a failure or restart, reconcile the run's charges before resuming. In-memory reservations and keys disappear on restart.
 
 Save any state you need before calling [`actor.metamorph(target_actor_id, input, build)?`](https://docs.apify.com/api/v2/actor-run-metamorph-post) or [`actor.reboot()?`](https://docs.apify.com/api/v2/actor-run-reboot-post). Omit `input` (or pass `.Null`) to send no body, or supply `raw_input` for non-JSON content types. Both operations honor `APIFY_METAMORPH_AFTER_SLEEP_MILLIS` (default 300,000 ms on platform runs) or an explicit `after_sleep_ms` override after a successful transition so the process does not exit before the platform replaces the container. While events are active, each operation emits `persistState` before the request. Success returns the run details, closes this Actor handle and leaves the caller responsible for returning from `main`. On error the handle and its listeners stay open and usable. Check the run status before retrying.
 
@@ -99,6 +107,19 @@ After `migrating` or `aborting`, the SDK sends one final `persistState` and stop
 
 Run `CONTAINER_ENGINE=podman scripts/test.sh`. The first image build fetches the pinned compiler and dependencies. Tests run offline with in-memory storage, simulated settings and clocks, and loopback HTTP and WebSocket servers. They need no credentials and make no live platform calls.
 
-The suite also runs the [live tests](live/README.md) against a fake platform on loopback. `scripts/live-verify.sh` runs them on the real one with your token. It only reads, unless you pass `--write`, which builds a temporary private Actor and deletes it again.
+The suite checks the [feature inventory](docs/coverage.md) and runs the [live test scenarios](live/README.md) against a fake platform on loopback. A mapping means the entry point exists and has tests in that feature area. Defaults and errors can differ across SDKs.
+
+Public record URLs are unsigned, and named dataset views require the platform. You must select proxy tiers explicitly. The SDK doesn't parse JSON5 or decrypt input fields automatically.
 
 Run `scripts/test.sh scrapy` separately to test the optional Python bridge. The [example image smoke test](.actor/README.md) checks the compiled Actor as a nonroot process.
+
+## Live checks
+
+`scripts/live-verify.sh` requires `APIFY_TOKEN` and runs both offline suites first. By default, it checks the account, looks for leftover resources, and tests external Apify Proxy access. A plan restriction gives `SKIP` for that proxy check.
+
+- `--write` builds and runs a private Actor. The script attempts cleanup even after failures. Check reported names in Apify Console for leftover Actors, tasks, or storages.
+- The [paid event test](live/README.md#charge-a-real-event) uses a separate Actor. `--prepare-charge` creates and builds it. A person sets the price and publishes it. `--charge` can incur a real charge. Run `--remove-charge` to make the Actor free, unpublish it manually, then repeat `--remove-charge` to delete it.
+
+At [1073278](https://github.com/apify-vibe/apify-sdk-blood/commit/10732788cfa2f5d19c470cf23761e12c76d6b7d0), the live run passed storage, lifecycle, events, child runs, webhook, web server, on-platform proxy, and cleanup checks. External proxy access failed under the account's plan. The live run skipped migration, which the offline suite simulates.
+
+The separate paid event test passed after the tester added an output schema to the deployed Actor. The repository now includes that schema. The updated charge cleanup has offline coverage.
