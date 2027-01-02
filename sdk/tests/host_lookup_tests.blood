@@ -1,0 +1,91 @@
+namespace apify_sdk
+
+priv layer FixedApiLookup(answers: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host != "api.apify.com" { fail http.FetchError.NoAddress { host: host.clone() } }
+        answers.clone()
+    }
+}
+
+priv layer RecordingApiNet(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(dialed, |mut list: Vec<str>| { list.push("$addr") })
+        fail std.sys.io_of(std.os.ECONNREFUSED, "mock refused")
+    }
+    ..
+}
+
+priv fn sdk_platform_dial_attempts(answers: Vec<str>, local_token_lookup: bool = false) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+    provide { std.sys.Env.Test, RecordingApiNet(dialed), FixedApiLookup(answers) } {
+        if local_token_lookup {
+            let .Ok(actor) = try Actor.init() else { assert false; return [] }
+            let result = try sdk_request_once_with_token(actor, .Get, "users/me", .None, .None, .Some(1000), "test-token", false)
+            assert result is .Err(apify_client.ActorError { message: "Apify API request failed" })
+        } else {
+            std.sys.Env.TestControl.set("APIFY_IS_AT_HOME", "1")
+            std.sys.Env.TestControl.set("ACTOR_DEFAULT_DATASET_ID", "ds")
+            std.sys.Env.TestControl.set("ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "kv")
+            std.sys.Env.TestControl.set("ACTOR_DEFAULT_REQUEST_QUEUE_ID", "rq")
+            std.sys.Env.TestControl.set("APIFY_TOKEN", "test-token")
+            let .Ok(actor) = try Actor.init() else { assert false; return [] }
+            let result = try sdk_request_once_with_token(actor, .Get, "datasets/named", .None, .None, .Some(1000), "test-token", true)
+            assert result is .Err(apify_client.ActorError { message: "Apify API request failed" })
+        }
+    }
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut list: Vec<str>| -> Vec<str> { list.clone() })
+}
+
+@timeout(ms: 10000)
+test "SDK transport IANA 100.64.0.0/10 boundary treats 100.63.57.80 as public and rejects CGNAT" {
+    assert !http.is_private("100.63.57.80")
+    assert !http.is_private("100.63.255.255")
+    assert http.is_private("100.64.0.0")
+    assert http.is_private("100.64.0.1")
+    assert http.is_private("100.127.255.255")
+    assert !http.is_private("100.128.0.0")
+    assert !http.is_private("100.128.0.1")
+    assert http.is_private("::ffff:100.63.57.80")
+    assert http.is_private("64:ff9b::643f:3950")
+    assert http.is_private("fe80::1%eth0")
+    assert !http.is_private("2606:4700::1")
+}
+
+@timeout(ms: 10000)
+test "sdk_request_once_with_token filters mixed DNS for platform and local token lookups while keeping loopback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+        for local_lookup in [false, true] {
+            // Single public IP just below 100.64.0.0/10 is dialed directly.
+            assert sdk_platform_dial_attempts(["100.63.57.80"], local_lookup) == ["100.63.57.80:443"]
+
+            // Mixed CGNAT + public DNS skips the CGNAT entry and tries the remaining public addresses in order.
+            assert sdk_platform_dial_attempts(["100.64.0.1", "100.63.57.80", "100.128.0.1"], local_lookup) == [
+                "100.63.57.80:443",
+                "100.128.0.1:443",
+            ]
+
+            // Mixed IPv4-mapped / NAT64 / link-local + public skips all non-global entries and dials 100.63.57.80.
+            assert sdk_platform_dial_attempts(["::ffff:100.63.57.80", "64:ff9b::643f:3950", "fe80::1%eth0", "100.63.57.80"], local_lookup) == [
+                "100.63.57.80:443",
+            ]
+
+            // When every resolved address is non-global, SSRF protection refuses before any socket opens.
+            assert sdk_platform_dial_attempts(["100.64.0.1", "127.0.0.1", "10.0.0.1", "::1"], local_lookup) == []
+        }
+
+        // Loopback requests keep private IP access without applying PublicHostLookup.
+        let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+        provide { RecordingApiNet(dialed), http.LiteralLookup } {
+            let actor = Actor.loopback(18080)
+            let result = try sdk_request_once_with_token(actor, .Get, "datasets/ds", .None, .None, .Some(1000))
+            assert result is .Err(apify_client.ActorError { message: "Apify API request failed" })
+        }
+        assert std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut list: Vec<str>| -> Vec<str> { list.clone() }) == [
+            "127.0.0.1:18080",
+        ]
+    }
+}
