@@ -5,7 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "html", source: .Blood }
-        Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "3c3adace8d54ca2bf0901b0738a7d5f4a2517d45", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "e57932703e32f7afb26c45cdb36246131518647d", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "regex", source: .Blood }

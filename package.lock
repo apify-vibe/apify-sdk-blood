@@ -4,8 +4,8 @@ Lock {
       name: "apify_client"
       url: "https://github.com/apify-vibe/apify-client-blood.git"
       version: "0.0.1"
-      commit: "3c3adace8d54ca2bf0901b0738a7d5f4a2517d45"
-      hash: "blake3:1ff22e9df582c7d81d4478f4953ccdc5aa79bc3d4c65ee7b0a0fc1c8c8ee0b0c"
+      commit: "e57932703e32f7afb26c45cdb36246131518647d"
+      hash: "blake3:1a5fc30b711ecb852f0fb354b12b7b8dd0777805742bb3d5d1ca8e904a1b3b43"
       path: "client"
       deps: ["html", "http", "tls"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
